@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtualenv (machine-specific, ~42MB)
+my_venv/
+venv/
+env/
+
+# Local secrets / config
+.env
+.env.*
+*.local
+
+# macOS
+.DS_Store
