@@ -9,6 +9,7 @@ import queue
 import threading
 import time
 import json
+import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -35,6 +36,9 @@ DEFAULT_RETRIES = 2
 # through a download. Chunking makes yt-dlp re-request (and re-sign) as it goes.
 HTTP_CHUNK_SIZE = 10 * 1024 * 1024
 # ----------------------------
+
+# FFmpeg path for post-download conversion
+FFMPEG_PATH = shutil.which("ffmpeg")
 
 app = Flask(__name__)
 # In-memory structures
@@ -151,6 +155,78 @@ def load_history():
             except Exception:
                 return []
         return []
+
+def convert_to_mp4(input_path, output_path, job_queue=None):
+    """
+    Convert a video file to MP4 using ffmpeg.
+    Returns (success: bool, error_message: str or None)
+    """
+    if not FFMPEG_PATH:
+        return False, "ffmpeg not found in PATH"
+
+    # Use a temporary file to avoid check-then-act race and partial writes
+    import tempfile
+    tmp_fd, tmp_output_path = tempfile.mkstemp(suffix=".mp4", dir=os.path.dirname(output_path))
+    os.close(tmp_fd)
+
+    # ffmpeg command: -c:v libx264 -c:a aac -movflags +faststart -y
+    cmd = [
+        FFMPEG_PATH,
+        "-y",  # overwrite output
+        "-i", input_path,
+        "-c:v", "libx264",
+        "-c:a", "aac",
+        "-movflags", "+faststart",
+        tmp_output_path
+    ]
+
+    def log(msg):
+        if job_queue:
+            job_queue.put(msg)
+        else:
+            print(msg)
+
+    log(f"🔄 Converting to MP4: {os.path.basename(input_path)}")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        if result.returncode == 0:
+            # Atomic rename to final destination
+            try:
+                os.replace(tmp_output_path, output_path)
+            except OSError as e:
+                # Cleanup temp file on rename failure
+                try:
+                    os.remove(tmp_output_path)
+                except OSError:
+                    pass
+                raise
+            log(f"✅ Conversion complete: {os.path.basename(output_path)}")
+            return True, None
+        else:
+            err = result.stderr.strip() or result.stdout.strip() or "Unknown ffmpeg error"
+            log(f"❌ Conversion failed: {err}")
+            # Cleanup temp file
+            try:
+                os.remove(tmp_output_path)
+            except OSError:
+                pass
+            return False, err
+    except subprocess.TimeoutExpired:
+        log("❌ Conversion timed out (1 hour)")
+        # Cleanup temp file
+        try:
+            os.remove(tmp_output_path)
+        except OSError:
+            pass
+        return False, "Conversion timed out"
+    except (subprocess.SubprocessError, OSError) as e:
+        log(f"❌ Conversion error: {e}")
+        # Cleanup temp file
+        try:
+            os.remove(tmp_output_path)
+        except OSError:
+            pass
+        return False, str(e)
 
 # ----------------------------
 # Worker & download logic
@@ -300,8 +376,37 @@ def download_task(job_id):
                 shutil.move(actual, final_path)
                 q.put(f"✅ Saved: {final_path}")
 
+                # Post-download conversion to MP4
+                convert_warning = None
+                if options.get("convert_mp4"):
+                    if options.get("audio_only"):
+                        q.put("⏭️ Skipping conversion: audio-only job")
+                    elif ext.lower() == "mp4":
+                        q.put("⏭️ Skipping conversion: already MP4")
+                    elif not FFMPEG_PATH:
+                        convert_warning = "ffmpeg not found in PATH; skipping conversion"
+                        q.put(f"⚠️ {convert_warning}")
+                    else:
+                        mp4_path = os.path.join(save_folder, f"{Path(final_path).stem}.mp4")
+                        ok, err = convert_to_mp4(final_path, mp4_path, q)
+                        if ok:
+                            # Remove original and update final_path
+                            try:
+                                os.remove(final_path)
+                            except OSError as e:
+                                q.put(f"⚠️ Failed to remove original file: {e}")
+                                convert_warning = f"conversion succeeded but original not removed: {e}"
+                            final_path = mp4_path
+                            q.put(f"✅ Converted to MP4: {final_path}")
+                        else:
+                            q.put(f"⚠️ Conversion failed, keeping original: {err}")
+                            convert_warning = f"conversion failed: {err}"
+
                 # success
-                results.append({"url": url, "saved": final_path, "title": title})
+                result_entry = {"url": url, "saved": final_path, "title": title}
+                if convert_warning:
+                    result_entry["conversion_warning"] = convert_warning
+                results.append(result_entry)
                 success = True
 
             except Exception as e:
@@ -669,6 +774,7 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
           <label><input type="checkbox" id="best" checked> Auto best quality</label>
           <label><input type="checkbox" id="audio_only"> Audio (MP3)</label>
           <label><input type="checkbox" id="download_playlist"> Allow playlist</label>
+          <label><input type="checkbox" id="convert_mp4"> Convert to MP4</label>
         </div>
 
         <div>
@@ -1012,6 +1118,7 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
       best: document.getElementById("best").checked,
       audio_only: document.getElementById("audio_only").checked,
       download_playlist: document.getElementById("download_playlist").checked,
+      convert_mp4: document.getElementById("convert_mp4").checked,
       format_code: (document.getElementById("format_code").value || "").trim(),
       base_dir: (document.getElementById("base_dir").value || "").trim() || {{ default_base | tojson }}
     };
@@ -1152,7 +1259,8 @@ def start_job():
         "audio_only": bool(data.get("audio_only")),
         "download_playlist": bool(data.get("download_playlist")),
         "format_code": data.get("format_code") or None,
-        "base_dir": data.get("base_dir") or DEFAULT_BASE_SAVE
+        "base_dir": data.get("base_dir") or DEFAULT_BASE_SAVE,
+        "convert_mp4": bool(data.get("convert_mp4"))
     }
     job_id = str(uuid.uuid4())
     jobs[job_id] = queue.Queue()
