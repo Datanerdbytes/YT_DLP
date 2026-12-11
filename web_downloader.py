@@ -4,6 +4,8 @@ import re
 import sys
 import unicodedata
 import shutil
+import stat
+import tempfile
 import uuid
 import queue
 import threading
@@ -35,6 +37,8 @@ DEFAULT_RETRIES = 2
 # expire mid-transfer, which shows up as "HTTP Error 403: Forbidden" part-way
 # through a download. Chunking makes yt-dlp re-request (and re-sign) as it goes.
 HTTP_CHUNK_SIZE = 10 * 1024 * 1024
+# Maximum time allowed for a single ffmpeg conversion (seconds).
+CONVERSION_TIMEOUT = 60 * 60
 # ----------------------------
 
 # FFmpeg path for post-download conversion
@@ -89,6 +93,24 @@ def build_save_folder(base_dir, platform_name):
     folder = os.path.join(base_dir, platform_name)
     os.makedirs(folder, exist_ok=True)
     return folder
+
+def deduplicate_path(path, vid_id=""):
+    """Return a destination that does not replace an existing file."""
+    if not os.path.exists(path):
+        return path
+
+    stem, ext = os.path.splitext(path)
+    if vid_id:
+        candidate = f"{stem}_{vid_id}{ext}"
+        if not os.path.exists(candidate):
+            return candidate
+
+    counter = 1
+    while True:
+        candidate = f"{stem}_{counter}{ext}"
+        if not os.path.exists(candidate):
+            return candidate
+        counter += 1
 
 def detect_js_runtimes():
     """
@@ -156,77 +178,57 @@ def load_history():
                 return []
         return []
 
-def convert_to_mp4(input_path, output_path, job_queue=None):
+def convert_to_mp4(input_path, output_path):
     """
     Convert a video file to MP4 using ffmpeg.
-    Returns (success: bool, error_message: str or None)
+    Returns (success: bool, error_message: str or None).
     """
     if not FFMPEG_PATH:
         return False, "ffmpeg not found in PATH"
 
-    # Use a temporary file to avoid check-then-act race and partial writes
-    import tempfile
-    tmp_fd, tmp_output_path = tempfile.mkstemp(suffix=".mp4", dir=os.path.dirname(output_path))
+    # Keep partial output separate from the requested destination.
+    tmp_fd, tmp_output_path = tempfile.mkstemp(
+        suffix=".mp4", dir=os.path.dirname(output_path)
+    )
     os.close(tmp_fd)
 
-    # ffmpeg command: -c:v libx264 -c:a aac -movflags +faststart -y
     cmd = [
         FFMPEG_PATH,
-        "-y",  # overwrite output
+        "-y",  # the temporary output is exclusively ours
         "-i", input_path,
         "-c:v", "libx264",
         "-c:a", "aac",
         "-movflags", "+faststart",
-        tmp_output_path
+        tmp_output_path,
     ]
 
-    def log(msg):
-        if job_queue:
-            job_queue.put(msg)
-        else:
-            print(msg)
-
-    log(f"🔄 Converting to MP4: {os.path.basename(input_path)}")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        # Keep output as bytes: ffmpeg stderr is not guaranteed to be UTF-8.
+        result = subprocess.run(
+            cmd, capture_output=True, text=False, timeout=CONVERSION_TIMEOUT
+        )
         if result.returncode == 0:
-            # Atomic rename to final destination
-            try:
-                os.replace(tmp_output_path, output_path)
-            except OSError as e:
-                # Cleanup temp file on rename failure
-                try:
-                    os.remove(tmp_output_path)
-                except OSError:
-                    pass
-                raise
-            log(f"✅ Conversion complete: {os.path.basename(output_path)}")
+            # mkstemp uses mode 0600; retain the source's permissions instead.
+            os.chmod(tmp_output_path, stat.S_IMODE(os.stat(input_path).st_mode))
+            os.replace(tmp_output_path, output_path)
+            tmp_output_path = None
             return True, None
-        else:
-            err = result.stderr.strip() or result.stdout.strip() or "Unknown ffmpeg error"
-            log(f"❌ Conversion failed: {err}")
-            # Cleanup temp file
+
+        stderr = (result.stderr or b"").decode("utf-8", errors="replace").strip()
+        stdout = (result.stdout or b"").decode("utf-8", errors="replace").strip()
+        return False, stderr or stdout or "Unknown ffmpeg error"
+    except subprocess.TimeoutExpired:
+        return False, f"Conversion timed out after {CONVERSION_TIMEOUT} seconds"
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
+        return False, str(e)
+    finally:
+        # A successful rename clears the path; every failure must clean up
+        # without masking the conversion result.
+        if tmp_output_path is not None:
             try:
                 os.remove(tmp_output_path)
             except OSError:
                 pass
-            return False, err
-    except subprocess.TimeoutExpired:
-        log("❌ Conversion timed out (1 hour)")
-        # Cleanup temp file
-        try:
-            os.remove(tmp_output_path)
-        except OSError:
-            pass
-        return False, "Conversion timed out"
-    except (subprocess.SubprocessError, OSError) as e:
-        log(f"❌ Conversion error: {e}")
-        # Cleanup temp file
-        try:
-            os.remove(tmp_output_path)
-        except OSError:
-            pass
-        return False, str(e)
 
 # ----------------------------
 # Worker & download logic
@@ -370,11 +372,8 @@ def download_task(job_id):
                 safe_name = sanitize_filename(title, ext, save_folder)
                 final_path = os.path.join(save_folder, safe_name)
 
-                if os.path.exists(final_path):
-                    final_path = os.path.join(save_folder, f"{Path(final_path).stem}_{vid_id}.{ext}")
-
+                final_path = deduplicate_path(final_path, vid_id)
                 shutil.move(actual, final_path)
-                q.put(f"✅ Saved: {final_path}")
 
                 # Post-download conversion to MP4
                 convert_warning = None
@@ -387,22 +386,26 @@ def download_task(job_id):
                         convert_warning = "ffmpeg not found in PATH; skipping conversion"
                         q.put(f"⚠️ {convert_warning}")
                     else:
-                        mp4_path = os.path.join(save_folder, f"{Path(final_path).stem}.mp4")
-                        ok, err = convert_to_mp4(final_path, mp4_path, q)
+                        mp4_path = deduplicate_path(
+                            os.path.join(save_folder, f"{Path(final_path).stem}.mp4")
+                        )
+                        q.put(f"🔄 Converting to MP4: {os.path.basename(final_path)}")
+                        ok, err = convert_to_mp4(final_path, mp4_path)
                         if ok:
-                            # Remove original and update final_path
+                            # Remove original only after conversion succeeds.
                             try:
                                 os.remove(final_path)
                             except OSError as e:
                                 q.put(f"⚠️ Failed to remove original file: {e}")
                                 convert_warning = f"conversion succeeded but original not removed: {e}"
                             final_path = mp4_path
-                            q.put(f"✅ Converted to MP4: {final_path}")
                         else:
                             q.put(f"⚠️ Conversion failed, keeping original: {err}")
                             convert_warning = f"conversion failed: {err}"
 
-                # success
+                # Report the final path after conversion, not the source that
+                # a successful conversion has just removed.
+                q.put(f"✅ Saved: {final_path}")
                 result_entry = {"url": url, "saved": final_path, "title": title}
                 if convert_warning:
                     result_entry["conversion_warning"] = convert_warning
@@ -733,6 +736,7 @@ INDEX_HTML = r"""
     .history-entry strong { font-size: 0.875rem; }
     .history-entry .small { font-size: 0.75rem; }
     .history-results { margin-top: var(--space-2); font-size: 0.8125rem; }
+    .history-warning { color: var(--color-destructive); margin-top: var(--space-2); font-size: 0.8125rem; }
 
     @media (max-width: 767px) {
       body { padding: var(--space-2); }
@@ -1182,11 +1186,14 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
       if(r.url) platforms.add(detectPlatform(r.url));
     });
     const platformBadges = Array.from(platforms).map(p=>`<span class="platform-chip ${p.toLowerCase()}">${p}</span>`).join("");
+    const warnings = results.filter(r=>r.conversion_warning).map(r=>
+      `<div class="history-warning">⚠️ ${escapeHtml(r.conversion_warning)}</div>`
+    ).join("");
     entry.innerHTML = `<div class="history-entry-header">
       <div><strong>${h.id}</strong></div><div class="small">${d.toLocaleString()}</div>
     </div>
     <div style="margin-bottom:var(--space-2);">${platformBadges}</div>
-    <div class="history-results">Results: ${results.length} ${results.some(r=>r.error) ? "• Some failed" : ""}</div>`;
+    <div class="history-results">Results: ${results.length} ${results.some(r=>r.error) ? "• Some failed" : ""}</div>${warnings}`;
     return entry;
   }
 
