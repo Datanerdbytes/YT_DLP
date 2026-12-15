@@ -553,31 +553,38 @@ INDEX_HTML = r"""
   <meta charset="utf-8" />
   <title>Universal Web Video Downloader — C3</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <style>
     :root {
-      --color-primary: #6366F1;
-      --color-on-primary: #000000;
-      --color-secondary: #818CF8;
-      --color-on-secondary: #0F172A;
-      --color-accent: #059669;
-      --color-on-accent: #000000;
-      --color-background: #F5F3FF;
-      --color-foreground: #1E1B4B;
-      --color-card: #FFFFFF;
-      --color-card-foreground: #1E1B4B;
-      --color-muted: #EBEFF9;
+      --color-primary: #2563EB;
+      --color-on-primary: #FFFFFF;
+      --color-secondary: #3B82F6;
+      --color-on-secondary: #FFFFFF;
+      --color-accent: #EA580C;
+      --color-on-accent: #FFFFFF;
+      --color-background: #F8FAFC;
+      --color-foreground: #1E293B;
+      --color-card: rgba(255, 255, 255, 0.8);
+      --color-card-foreground: #1E293B;
+      --color-field: #FFFFFF;
+      --color-muted: #E9EFF8;
       --color-muted-foreground: #475569;
-      --color-border: #E0E7FF;
+      --color-border: #E2E8F0;
       --color-destructive: #DC2626;
       --color-on-destructive: #FFFFFF;
-      --color-ring: #6366F1;
+      --color-ring: #2563EB;
 
-      --radius-sm: 6px;
-      --radius-md: 10px;
-      --radius-lg: 14px;
-      --shadow-sm: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-      --shadow-md: 0 6px 18px rgba(0,0,0,0.06);
-      --transition: 150ms ease;
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --shadow-sm: 0 1px 2px 0 rgb(15 23 42 / 0.05);
+      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+      --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.12);
+      --transition: 180ms ease;
+      --space-1: 4px;
       --space-2: 8px;
       --space-3: 12px;
       --space-4: 16px;
@@ -585,67 +592,185 @@ INDEX_HTML = r"""
     }
 
     [data-theme="dark"] {
-      --color-background: #0f1115;
-      --color-foreground: #e6eef8;
-      --color-card: #0b0c0d;
-      --color-card-foreground: #e6eef8;
-      --color-muted: #1a1d21;
-      --color-muted-foreground: #9aa6b2;
-      --color-border: #2a2d33;
-      --color-ring: #1e90ff;
+      --color-primary: #3B82F6;
+      --color-secondary: #60A5FA;
+      --color-accent: #F97316;
+      --color-background: #0B1220;
+      --color-foreground: #E2E8F0;
+      --color-card: rgba(15, 23, 42, 0.8);
+      --color-card-foreground: #E2E8F0;
+      --color-field: #0F172A;
+      --color-muted: #1E293B;
+      --color-muted-foreground: #94A3B8;
+      --color-border: rgba(148, 163, 184, 0.28);
+      --color-ring: #60A5FA;
+      --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.35);
+      --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.45);
     }
 
     *, *::before, *::after { box-sizing: border-box; }
 
+    [hidden] { display: none !important; }
+
     body {
-      background: var(--color-background);
+      margin: 0;
+      padding-bottom: 64px;
+      background:
+        radial-gradient(1100px 520px at 8% -10%, rgba(37, 99, 235, 0.14), transparent 60%),
+        radial-gradient(900px 480px at 92% -18%, rgba(234, 88, 12, 0.12), transparent 60%),
+        var(--color-background);
+      background-attachment: fixed;
       color: var(--color-foreground);
       font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
-      padding: var(--space-4);
-      margin: 0;
       line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
     }
 
     @media (prefers-reduced-motion: reduce) {
-      * { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+      *, *::before, *::after { animation: none !important; transition: none !important; }
     }
 
-    header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: var(--space-4);
-      margin-bottom: var(--space-6);
+    .skip-link {
+      position: absolute; left: 12px; top: -48px; z-index: 100;
+      background: var(--color-primary); color: var(--color-on-primary);
+      padding: 8px 14px; border-radius: var(--radius-sm); text-decoration: none;
+      transition: top var(--transition);
     }
+    .skip-link:focus { top: 12px; }
 
-    h1 { font-size: 1.5rem; font-weight: 700; letter-spacing: -0.02em; margin: 0; }
-    h2 { font-size: 1.125rem; font-weight: 600; margin: 0 0 var(--space-2) 0; }
-    h3 { font-size: 1rem; font-weight: 600; margin: 0 0 var(--space-2) 0; }
-    h4 { font-size: 0.875rem; font-weight: 600; margin: 0 0 var(--space-2) 0; }
+    /* ---------- Navbar ---------- */
+    .navbar {
+      position: sticky; top: 0; z-index: 60;
+      background: var(--color-background);
+      background: color-mix(in srgb, var(--color-background) 78%, transparent);
+      -webkit-backdrop-filter: blur(14px);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--color-border);
+    }
+    .navbar-inner {
+      max-width: 1440px; margin: 0 auto;
+      display: flex; align-items: center; gap: var(--space-4);
+      padding: 10px 20px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .brand h1 {
+      font-size: 1.05rem; font-weight: 700; letter-spacing: -0.02em;
+      margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .brand-mark {
+      flex: none; width: 34px; height: 34px; border-radius: 10px;
+      display: grid; place-items: center; color: #fff;
+      background: linear-gradient(135deg, var(--color-primary), var(--color-accent));
+      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35);
+    }
+    .brand-mark .lucide { width: 18px; height: 18px; }
 
-    .small { font-size: 0.8125rem; color: var(--color-muted-foreground); }
+    .tabs {
+      flex: 1; display: flex; justify-content: center;
+    }
+    .tabs-inner {
+      display: inline-flex; gap: 2px; padding: 3px;
+      background: var(--color-muted);
+      border: 1px solid var(--color-border);
+      border-radius: 999px;
+    }
+    button.tab {
+      display: inline-flex; align-items: center; gap: 8px;
+      min-height: 38px; padding: 6px 20px;
+      border: none; border-radius: 999px;
+      background: transparent; color: var(--color-muted-foreground);
+      font-weight: 600; font-size: 0.9rem; cursor: pointer;
+      box-shadow: none;
+      transition: background var(--transition), color var(--transition), box-shadow var(--transition);
+    }
+    button.tab:hover:not(:disabled) { opacity: 1; color: var(--color-foreground); transform: none; }
+    button.tab[aria-selected="true"] {
+      background: var(--color-primary); color: var(--color-on-primary);
+      box-shadow: 0 2px 10px rgba(37, 99, 235, 0.4);
+    }
+    button.tab[aria-selected="true"]:hover:not(:disabled) { color: var(--color-on-primary); }
+    button.tab .lucide { width: 16px; height: 16px; }
 
+    .navbar-actions { display: flex; align-items: center; gap: var(--space-2); }
+    .icon-btn {
+      width: 42px; height: 42px; min-height: 42px; padding: 0;
+      display: inline-grid; place-items: center;
+      border-radius: 50%;
+      background: var(--color-muted); color: var(--color-foreground);
+      border: 1px solid var(--color-border);
+    }
+    .icon-btn .lucide { width: 19px; height: 19px; }
+
+    /* ---------- Page + shared output-folder bar ---------- */
+    .page { max-width: 1440px; margin: 0 auto; padding: var(--space-4) 20px; }
+
+    .shared-bar {
+      display: flex; align-items: center; gap: var(--space-3);
+      padding: 10px 14px; margin-bottom: var(--space-4);
+      background: var(--color-card);
+      -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-sm);
+    }
+    .shared-bar-icon { color: var(--color-primary); display: inline-flex; }
+    .shared-bar-icon .lucide { width: 19px; height: 19px; }
+    .shared-bar label { font-weight: 600; font-size: 0.9rem; white-space: nowrap; }
+    .shared-bar input[type=text] { flex: 1; min-width: 0; }
+    .shared-bar-hint { white-space: nowrap; }
+
+    /* ---------- Three-column layout ---------- */
     .wrap {
-      max-width: 1100px;
-      margin: 0 auto;
       display: grid;
-      grid-template-columns: 1fr;
-      gap: var(--space-6);
+      grid-template-columns: 2fr 1fr 1.1fr;
+      gap: var(--space-4);
+      align-items: start;
+    }
+    .col-form { grid-column: 1; }
+    .col-activity { grid-column: 2; }
+    .col-side { grid-column: 3; }
+
+    @media (max-width: 1279px) {
+      .wrap { grid-template-columns: 1fr 1fr; }
+      .col-form { grid-column: 1 / -1; }
+      .col-activity { grid-column: 1; }
+      .col-side { grid-column: 2; }
+    }
+    @media (max-width: 767px) {
+      .wrap { grid-template-columns: 1fr; }
+      .col-form, .col-activity, .col-side { grid-column: 1; }
     }
 
-    @media (min-width: 768px) {
-      .wrap { grid-template-columns: 1fr 360px; }
+    @keyframes panel-in {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
     }
+    .panel-in { animation: panel-in 220ms ease-out; }
 
+    /* ---------- Cards & type ---------- */
     .card {
       background: var(--color-card);
       color: var(--color-card-foreground);
-      padding: var(--space-4);
-      border-radius: var(--radius-md);
+      -webkit-backdrop-filter: blur(12px);
+      backdrop-filter: blur(12px);
+      padding: 20px;
+      border-radius: var(--radius-lg);
       border: 1px solid var(--color-border);
-      box-shadow: var(--shadow-sm);
+      box-shadow: var(--shadow-md);
     }
+    .flexcol { display: flex; flex-direction: column; gap: var(--space-3); }
+    .side-section { border-top: 1px solid var(--color-border); padding-top: var(--space-4); }
 
+    h2 { font-size: 1.05rem; font-weight: 650; letter-spacing: -0.015em; margin: 0 0 2px; }
+    h3 { font-size: 0.95rem; font-weight: 650; margin: 0 0 var(--space-2); }
+
+    .small { font-size: 0.8125rem; color: var(--color-muted-foreground); }
+    .helper-text { font-size: 0.75rem; color: var(--color-muted-foreground); margin: var(--space-1) 0 0; }
+    .error-inline { color: var(--color-destructive); font-size: 0.8125rem; display: none; }
+
+    .field-label { display: block; font-size: 0.875rem; font-weight: 600; margin-bottom: var(--space-1); }
+
+    /* ---------- Forms ---------- */
     .dropzone {
       border: 2px dashed var(--color-border);
       padding: var(--space-4);
@@ -653,73 +778,116 @@ INDEX_HTML = r"""
       text-align: center;
       color: var(--color-muted-foreground);
       cursor: pointer;
-      transition: border-color var(--transition), background var(--transition);
+      display: flex; flex-direction: column; align-items: center; gap: var(--space-2);
+      transition: border-color var(--transition), background var(--transition), color var(--transition);
     }
-
-    .dropzone.drag-over { border-color: var(--color-primary); background: var(--color-muted); }
+    .dropzone .lucide { width: 22px; height: 22px; }
+    .dropzone:hover { border-color: var(--color-primary); color: var(--color-foreground); }
+    .dropzone.drag-over { border-color: var(--color-primary); background: var(--color-muted); color: var(--color-foreground); }
 
     textarea {
       width: 100%;
-      height: 110px;
+      height: 124px;
       padding: var(--space-3);
-      border-radius: var(--radius-sm);
+      border-radius: var(--radius-md);
       border: 1px solid var(--color-border);
-      background: var(--color-card);
+      background: var(--color-field);
       color: var(--color-card-foreground);
       font-family: inherit;
       font-size: 0.9375rem;
       resize: vertical;
       transition: border-color var(--transition), box-shadow var(--transition);
     }
-
-    textarea:focus { outline: none; border-color: var(--color-ring); box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2); }
+    textarea:focus, input[type=text]:focus, select:focus {
+      outline: none; border-color: var(--color-ring);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ring) 25%, transparent);
+    }
 
     input[type=text], select {
-      width: 100%;
-      padding: var(--space-3);
+      padding: 10px var(--space-3);
       border-radius: var(--radius-sm);
       border: 1px solid var(--color-border);
-      background: var(--color-card);
+      background: var(--color-field);
       color: var(--color-card-foreground);
       font-size: 0.9375rem;
+      font-family: inherit;
+      min-height: 44px;
       transition: border-color var(--transition), box-shadow var(--transition);
     }
 
-    input[type=text]:focus, select:focus { outline: none; border-color: var(--color-ring); box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2); }
+    .options-grid {
+      display: grid; grid-template-columns: 1fr 1fr;
+      gap: 10px var(--space-4);
+    }
+    @media (max-width: 480px) { .options-grid { grid-template-columns: 1fr; } }
 
-    label { display: flex; align-items: center; gap: var(--space-2); font-size: 0.9375rem; cursor: pointer; }
-    label input[type=checkbox] { width: 18px; height: 18px; cursor: pointer; }
-
-    button {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: var(--space-2);
-      padding: var(--space-3) var(--space-4);
-      border-radius: var(--radius-sm);
+    label.toggle {
+      display: inline-flex; align-items: center; gap: 10px;
+      font-size: 0.9rem; font-weight: 500; cursor: pointer;
+    }
+    label.toggle input[type=checkbox] {
+      appearance: none; -webkit-appearance: none;
+      flex: none; width: 42px; height: 24px; margin: 0;
+      border-radius: 999px; position: relative; cursor: pointer;
+      background: var(--color-muted);
       border: 1px solid var(--color-border);
+      transition: background var(--transition), border-color var(--transition), box-shadow var(--transition);
+    }
+    label.toggle input[type=checkbox]::after {
+      content: ""; position: absolute; top: 2px; left: 2px;
+      width: 18px; height: 18px; border-radius: 50%;
+      background: #fff; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
+      transition: transform var(--transition);
+    }
+    label.toggle input[type=checkbox]:checked { background: var(--color-primary); border-color: var(--color-primary); }
+    label.toggle input[type=checkbox]:checked::after { transform: translateX(18px); }
+    label.toggle input[type=checkbox]:focus-visible {
+      outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ring) 35%, transparent);
+    }
+
+    /* ---------- Buttons ---------- */
+    button {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 10px 18px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
       background: var(--color-primary);
       color: var(--color-on-primary);
       font-weight: 600;
       font-size: 0.9375rem;
       cursor: pointer;
-      transition: background var(--transition), border-color var(--transition), box-shadow var(--transition);
+      transition: background var(--transition), box-shadow var(--transition), transform var(--transition), opacity var(--transition);
       min-height: 44px;
       font-family: inherit;
     }
-
-    button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--color-ring); }
-    button:hover:not(:disabled) { opacity: 0.9; }
+    button .lucide { width: 17px; height: 17px; flex: none; }
+    button:focus-visible { outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ring) 40%, transparent); }
+    button:hover:not(:disabled) {
+      transform: translateY(-1px);
+      box-shadow: 0 6px 16px rgba(37, 99, 235, 0.35);
+    }
+    button:active:not(:disabled) { transform: translateY(0) scale(0.98); box-shadow: none; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
 
-    button.secondary { background: var(--color-muted); color: var(--color-muted-foreground); border-color: var(--color-border); }
-    button.secondary:hover:not(:disabled) { background: var(--color-border); }
+    button.secondary {
+      background: var(--color-muted); color: var(--color-foreground);
+      border-color: var(--color-border);
+    }
+    button.secondary:hover:not(:disabled) { box-shadow: var(--shadow-sm); }
 
-    .platform-chips { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+    .accent { background: var(--color-accent); color: var(--color-on-accent); }
+    .accent:hover:not(:disabled) { box-shadow: 0 6px 16px rgba(234, 88, 12, 0.35); }
+
+    .controls { display: flex; gap: var(--space-2); flex-wrap: wrap; }
+    .controls button { flex: 1; }
+    .row { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
+
+    /* ---------- Platform chips ---------- */
+    .platform-chips { display: flex; flex-wrap: wrap; gap: var(--space-2); }
     .platform-chip {
       display: inline-flex; align-items: center; gap: var(--space-2);
-      padding: 2px 8px; background: var(--color-muted); color: var(--color-muted-foreground);
-      border-radius: var(--radius-lg); font-size: 0.75rem; font-weight: 600;
+      padding: 2px 10px; background: var(--color-muted); color: var(--color-muted-foreground);
+      border-radius: 999px; font-size: 0.75rem; font-weight: 600;
     }
     .platform-chip.youtube { background: #e6f0ff; color: #1a3a8c; }
     .platform-chip.x { background: #fff3e0; color: #8a4a00; }
@@ -728,18 +896,49 @@ INDEX_HTML = r"""
     .platform-chip.reddit { background: #ffe9e9; color: #8a1a1a; }
     .platform-chip.tiktok { background: #f0e6ff; color: #4a1a8c; }
     .platform-chip.other { background: var(--color-muted); color: var(--color-muted-foreground); }
+    [data-theme="dark"] .platform-chip { background: var(--color-muted); }
+    [data-theme="dark"] .platform-chip.youtube { color: #93c5fd; }
+    [data-theme="dark"] .platform-chip.x { color: #fdba74; }
+    [data-theme="dark"] .platform-chip.facebook { color: #93c5fd; }
+    [data-theme="dark"] .platform-chip.instagram { color: #fda4af; }
+    [data-theme="dark"] .platform-chip.reddit { color: #fca5a5; }
+    [data-theme="dark"] .platform-chip.tiktok { color: #c4b5fd; }
 
-    .helper-text { font-size: 0.75rem; color: var(--color-muted-foreground); margin-top: var(--space-2); }
-    .error-inline { color: var(--color-destructive); font-size: 0.8125rem; margin-top: var(--space-2); display: none; }
-
-    .controls { display: flex; gap: var(--space-2); margin-top: var(--space-4); flex-wrap: wrap; }
-    .row { display: flex; gap: var(--space-2); align-items: center; margin-top: var(--space-2); flex-wrap: wrap; }
-    .flexcol { display: flex; flex-direction: column; gap: var(--space-3); }
+    /* ---------- Console drawer (shared live log) ---------- */
+    .console-drawer {
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 55;
+      height: min(340px, 48vh);
+      display: flex; flex-direction: column;
+      background: var(--color-background);
+      background: color-mix(in srgb, var(--color-card) 94%, transparent);
+      -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+      border-top: 1px solid var(--color-border);
+      box-shadow: 0 -10px 30px rgba(2, 6, 23, 0.14);
+      transform: translateY(calc(100% - 47px));
+      transition: transform 240ms ease;
+    }
+    .console-drawer.open { transform: translateY(0); }
+    .console-head {
+      flex: none; height: 47px;
+      display: flex; align-items: center; gap: var(--space-2);
+      padding: 4px 12px;
+    }
+    #console-toggle {
+      flex: 1; justify-content: flex-start;
+      min-height: 40px; padding: 6px 10px;
+      background: transparent; color: var(--color-foreground);
+      font-size: 0.9rem;
+    }
+    #console-toggle:hover:not(:disabled) { transform: none; box-shadow: none; background: var(--color-muted); }
+    .console-chevron { margin-left: auto; display: inline-flex; transition: transform var(--transition); }
+    .console-drawer.open .console-chevron { transform: rotate(180deg); }
+    .console-clear { min-height: 36px; padding: 4px 12px; font-size: 0.8125rem; }
 
     #log {
+      flex: 1; min-height: 0;
+      margin: 0 12px 12px;
       background: var(--color-muted);
       color: var(--color-card-foreground);
-      height: 300px;
       overflow: auto;
       padding: var(--space-3);
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -747,32 +946,34 @@ INDEX_HTML = r"""
       white-space: pre-wrap;
       border-radius: var(--radius-sm);
       border: 1px solid var(--color-border);
+      scrollbar-width: thin;
     }
 
-    #active-jobs { margin-top: var(--space-4); }
+    /* ---------- Jobs ---------- */
+    #active-jobs { display: flex; flex-direction: column; gap: var(--space-3); }
     .job-card {
       border: 1px solid var(--color-border);
       border-radius: var(--radius-md);
       padding: var(--space-3);
-      margin-bottom: var(--space-3);
-      background: var(--color-card);
-      animation: slideIn var(--transition) ease-out;
+      background: var(--color-field);
+      box-shadow: var(--shadow-sm);
+      transition: transform var(--transition), box-shadow var(--transition);
     }
-    @keyframes slideIn {
-      from { opacity: 0; transform: translateY(6px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
+    .job-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); }
     .job-card-header { display: flex; justify-content: space-between; align-items: start; gap: var(--space-2); margin-bottom: var(--space-2); }
     .job-id { font-family: ui-monospace, monospace; font-size: 0.75rem; color: var(--color-muted-foreground); }
     .job-urls { font-size: 0.8125rem; color: var(--color-card-foreground); word-break: break-all; margin-bottom: var(--space-2); }
     .job-progress { width: 100%; height: 6px; background: var(--color-muted); border-radius: 3px; overflow: hidden; margin-bottom: var(--space-2); }
-    .job-progress-bar { height: 100%; background: var(--color-primary); width: 0%; transition: width 200ms ease; }
-    .job-status { display: inline-flex; align-items: center; gap: var(--space-1); padding: 2px 8px; border-radius: var(--radius-lg); font-size: 0.75rem; font-weight: 600; }
+    .job-progress-bar { height: 100%; background: var(--color-primary); width: 0%; transition: width 200ms ease; border-radius: 3px; }
+    .job-status { display: inline-flex; align-items: center; gap: var(--space-1); padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; white-space: nowrap; }
     .job-status.running { background: #e6f0ff; color: #1a3a8c; }
     .job-status.done { background: #e6f7ee; color: #1a5c3a; }
     .job-status.error { background: #fdeeee; color: #8a1a1a; }
+    [data-theme="dark"] .job-status.running { background: #172554; color: #93c5fd; }
+    [data-theme="dark"] .job-status.done { background: #052e16; color: #86efac; }
+    [data-theme="dark"] .job-status.error { background: #450a0a; color: #fca5a5; }
     .job-actions { display: flex; gap: var(--space-2); margin-top: var(--space-2); flex-wrap: wrap; }
-    .job-actions button { padding: 2px 8px; font-size: 0.75rem; min-height: auto; }
+    .job-actions button { padding: 6px 12px; font-size: 0.75rem; min-height: 36px; }
     .job-saved { font-size: 0.8125rem; color: var(--color-accent); word-break: break-all; margin-top: var(--space-2); }
     .job-saved a { color: var(--color-accent); text-decoration: underline; cursor: pointer; }
 
@@ -781,62 +982,110 @@ INDEX_HTML = r"""
       color: var(--color-muted-foreground);
       border: 1px dashed var(--color-border);
       border-radius: var(--radius-md);
-      background: var(--color-muted);
+      background: color-mix(in srgb, var(--color-muted) 55%, transparent);
+      font-size: 0.875rem;
     }
+    .empty-state:only-child { margin: 0; }
 
     #jobs { display: flex; flex-direction: column; gap: var(--space-2); }
     .job-item {
       padding: var(--space-3); border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm); background: var(--color-card);
-      display: flex; justify-content: space-between; align-items: center;
+      border-radius: var(--radius-md); background: var(--color-field);
+      display: flex; justify-content: space-between; align-items: center; gap: var(--space-2);
     }
-    .job-item-info { display: flex; flex-direction: column; gap: var(--space-1); }
+    .job-item-info { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
     .job-item strong { font-size: 0.875rem; }
     .job-item .small { font-size: 0.75rem; }
+    .job-item button { padding: 6px 12px; font-size: 0.75rem; min-height: 36px; flex: none; }
 
+    /* ---------- History ---------- */
     #history { display: flex; flex-direction: column; gap: var(--space-2); }
     .history-pagination {
       display: flex; align-items: center; justify-content: space-between;
       gap: var(--space-2); margin-top: var(--space-3);
     }
-    .history-pagination button {
-      padding: var(--space-2) var(--space-3);
-      font-size: 0.8125rem; min-height: auto; flex-shrink: 0;
-    }
+    .history-pagination button { padding: 6px 12px; font-size: 0.8125rem; min-height: 36px; flex-shrink: 0; }
     .history-entry {
       padding: var(--space-3); border: 1px solid var(--color-border);
-      border-radius: var(--radius-sm); background: var(--color-card);
+      border-radius: var(--radius-md); background: var(--color-field);
     }
     .history-entry-header { display: flex; justify-content: space-between; align-items: start; gap: var(--space-2); margin-bottom: var(--space-2); }
-    .history-entry strong { font-size: 0.875rem; }
+    .history-entry strong { font-size: 0.875rem; word-break: break-all; }
     .history-entry .small { font-size: 0.75rem; }
     .history-results { margin-top: var(--space-2); font-size: 0.8125rem; }
     .history-warning { color: var(--color-destructive); margin-top: var(--space-2); font-size: 0.8125rem; }
 
+    /* ---------- Responsive chrome ---------- */
+    @media (max-width: 900px) {
+      .brand h1 { font-size: 0.95rem; }
+      .shared-bar-hint { display: none; }
+    }
     @media (max-width: 767px) {
-      body { padding: var(--space-2); }
-      header { flex-direction: column; align-items: stretch; gap: var(--space-3); }
-      h1 { font-size: 1.25rem; }
-      textarea { height: 90px; }
+      .page { padding: var(--space-3) var(--space-3); }
+      .navbar-inner { flex-wrap: wrap; padding: 10px 12px; }
+      .brand { flex: 1; }
+      .navbar-actions { order: 2; }
+      .tabs { order: 3; flex-basis: 100%; justify-content: stretch; }
+      .tabs-inner { display: flex; width: 100%; }
+      button.tab { flex: 1; justify-content: center; }
+      .shared-bar { flex-wrap: wrap; }
+      .shared-bar label { flex-basis: 100%; }
       .controls { flex-direction: column; }
       .controls button { width: 100%; }
+      .card { padding: var(--space-4); }
+      textarea { height: 100px; }
     }
-  </style>
+</style>
 </head>
 <body>
-  <header>
-    <h1>Universal Web Video Downloader — C3</h1>
-    <button id="theme-toggle" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">
-      <span id="theme-icon">🌙</span>
-    </button>
+  <a class="skip-link" href="#view-download">Skip to download form</a>
+
+  <header class="navbar">
+    <div class="navbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"><i data-lucide="arrow-down-to-line"></i></span>
+        <h1>Universal Web Video Downloader — C3</h1>
+      </div>
+
+      <nav class="tabs" aria-label="Features">
+        <div class="tabs-inner" role="tablist">
+          <button id="tab-download" class="tab" type="button" role="tab" aria-selected="true" aria-controls="view-download">
+            <i data-lucide="download" aria-hidden="true"></i><span>Download</span>
+          </button>
+          <button id="tab-convert" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-convert" tabindex="-1">
+            <i data-lucide="file-video" aria-hidden="true"></i><span>Convert to MP4</span>
+          </button>
+        </div>
+      </nav>
+
+      <div class="navbar-actions">
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">
+          <span id="theme-icon"><i data-lucide="moon" aria-hidden="true"></i></span>
+        </button>
+      </div>
+    </div>
   </header>
 
-  <div class="wrap">
-    <main>
-      <section class="card flexcol">
-        <div class="small">Paste URLs (one per line). Drag & drop is supported. You can also paste from clipboard.</div>
+  <div class="page">
+    <section id="shared-bar" class="shared-bar" aria-label="Output folder">
+      <span class="shared-bar-icon" aria-hidden="true"><i data-lucide="folder-open"></i></span>
+      <label for="base_dir">Output folder</label>
+      <input type="text" id="base_dir" placeholder="Output folder" value="{{ default_base }}">
+      <span class="small shared-bar-hint">Downloads and conversions are saved here.</span>
+    </section>
 
-        <div class="dropzone" id="dropzone" role="button" aria-label="Drop URLs here" tabindex="0">Drop URLs here or paste into the textarea below</div>
+    <div class="wrap">
+      <!-- Column 1: Download form -->
+      <section id="view-download" class="card flexcol col-form" role="tabpanel" aria-labelledby="tab-download">
+        <div>
+          <h2>Download videos</h2>
+          <div class="small">Paste URLs (one per line). Drag &amp; drop is supported. You can also paste from clipboard.</div>
+        </div>
+
+        <div class="dropzone" id="dropzone" role="button" aria-label="Drop URLs here" tabindex="0">
+          <i data-lucide="link" aria-hidden="true"></i>
+          <span>Drop URLs here or paste into the textarea below</span>
+        </div>
 
         <textarea id="urls" placeholder="https://www.youtube.com/watch?v=...
 https://x.com/...
@@ -849,74 +1098,100 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
 
         <div id="url-validation" class="error-inline" role="alert">Please enter at least one URL.</div>
 
-        <div class="row">
-          <label><input type="checkbox" id="best" checked> Auto best quality</label>
-          <label><input type="checkbox" id="audio_only"> Audio (MP3)</label>
-          <label><input type="checkbox" id="download_playlist"> Allow playlist</label>
-          <label><input type="checkbox" id="convert_mp4"> Convert to MP4</label>
+        <div class="options-grid">
+          <label class="toggle"><input type="checkbox" id="best" checked><span>Auto best quality</span></label>
+          <label class="toggle"><input type="checkbox" id="audio_only"><span>Audio (MP3)</span></label>
+          <label class="toggle"><input type="checkbox" id="download_playlist"><span>Allow playlist</span></label>
+          <label class="toggle"><input type="checkbox" id="convert_mp4"><span>Convert to MP4</span></label>
         </div>
 
         <div>
-          <label>Format code (optional)</label>
-          <input type="text" id="format_code" placeholder="leave blank to auto-select best">
+          <label class="field-label" for="format_code">Format code (optional)</label>
+          <input type="text" id="format_code" placeholder="leave blank to auto-select best" style="width:100%">
           <p class="helper-text">e.g. <code>248+251</code> or <code>best</code>. Leave blank to auto-select best quality.</p>
         </div>
 
         <div class="row">
-          <input type="text" id="base_dir" placeholder="Output folder" value="{{ default_base }}">
-          <button id="choose_clipboard" type="button" class="secondary">Paste from clipboard</button>
-          <button id="list_formats" type="button" class="secondary">List formats (first URL)</button>
+          <button id="choose_clipboard" type="button" class="secondary"><i data-lucide="clipboard-paste" aria-hidden="true"></i>Paste from clipboard</button>
+          <button id="list_formats" type="button" class="secondary"><i data-lucide="list-video" aria-hidden="true"></i>List formats (first URL)</button>
         </div>
 
         <div class="controls">
-          <button id="start" type="button">Start Download</button>
-          <button id="batch" type="button" class="secondary">Queue Job</button>
-          <button id="clearlogs" type="button" class="secondary">Clear Logs</button>
+          <button id="start" type="button"><i data-lucide="play" aria-hidden="true"></i>Start Download</button>
+          <button id="batch" type="button" class="secondary"><i data-lucide="layers" aria-hidden="true"></i>Queue Job</button>
+        </div>
+      </section>
+
+      <!-- Column 1 (alt): Convert an existing video to MP4 -->
+      <section id="view-convert" class="card flexcol col-form" role="tabpanel" aria-labelledby="tab-convert" hidden>
+        <div>
+          <h2>Convert to MP4</h2>
+          <div class="small">Already have a video (for example a <code>.webm</code> downloaded with another app)? Upload it here and it is converted to MP4 with ffmpeg. Results are saved to <code>&lt;output folder&gt;/Uploads</code>; your original file stays untouched.</div>
         </div>
 
-        <h3>Live log</h3>
-        <div id="log" class="log" aria-live="polite" aria-label="Live download log">No job started yet.</div>
-
-        <div id="active-jobs">
-          <div class="empty-state" id="active-jobs-empty">No active jobs.</div>
+        <div class="dropzone" id="upload-dropzone" role="button" tabindex="0" aria-label="Drop video files here or click to choose files">
+          <i data-lucide="upload-cloud" aria-hidden="true"></i>
+          <span>Drop video files here or click to choose files</span>
         </div>
-
-        <h3>Convert an existing video to MP4</h3>
-        <div class="small">Already have a video (for example a <code>.webm</code> downloaded with another app)? Upload it here and it is converted to MP4 with ffmpeg. Results are saved to <code>&lt;output folder&gt;/Uploads</code>; your original file stays untouched.</div>
-
-        <div class="dropzone" id="upload-dropzone" role="button" tabindex="0" aria-label="Drop video files here or click to choose files">Drop video files here or click to choose files</div>
         <input type="file" id="upload_files" multiple accept=".webm,.mkv,.mov,.avi,.m4v,.flv,.wmv,.mpg,.mpeg,.ts,.ogv,video/*" hidden>
         <div class="small" id="upload-selection">No files selected.</div>
 
         <div class="controls">
-          <button id="convert_upload" type="button">Convert Uploaded Files to MP4</button>
-        </div>
-
-        <div id="upload-results" class="flexcol"></div>
-      </section>
-    </main>
-
-    <aside class="card flexcol">
-      <section>
-        <h3>Pending Jobs</h3>
-        <div id="jobs" class="jobs"></div>
-      </section>
-
-      <section style="margin-top: var(--space-4);">
-        <h3>Download history</h3>
-        <div id="history" class="history"></div>
-        <div id="history-pagination" class="history-pagination" hidden>
-          <span id="history-count" class="small"></span>
-          <button id="history_load_more" type="button" class="secondary">Load more</button>
-        </div>
-        <div style="margin-top: var(--space-3);">
-          <button id="refresh_history" type="button" class="secondary">Refresh History</button>
-          <button id="download_history" type="button" class="secondary">Export History</button>
+          <button id="convert_upload" class="accent" type="button"><i data-lucide="repeat" aria-hidden="true"></i>Convert Uploaded Files to MP4</button>
         </div>
       </section>
-    </aside>
+
+      <!-- Column 2: activity for the active feature -->
+      <section id="activity-download" class="card flexcol col-activity" aria-label="Active download jobs">
+        <h2>Active Jobs</h2>
+        <div id="active-jobs">
+          <div class="empty-state" id="active-jobs-empty">No active jobs.</div>
+        </div>
+      </section>
+
+      <section id="activity-convert" class="card flexcol col-activity" aria-label="Conversion results" hidden>
+        <h2>Conversion Results</h2>
+        <div id="upload-results" class="flexcol">
+          <div class="empty-state">No conversions yet. Converted files will appear here.</div>
+        </div>
+      </section>
+
+      <!-- Column 3: queue + history (shared by both features) -->
+      <aside id="side-panel" class="card flexcol col-side">
+        <section>
+          <h2>Pending Jobs</h2>
+          <div id="jobs" class="jobs"></div>
+        </section>
+
+        <section class="side-section flexcol">
+          <h2>Download history</h2>
+          <div id="history" class="history"></div>
+          <div id="history-pagination" class="history-pagination" hidden>
+            <span id="history-count" class="small"></span>
+            <button id="history_load_more" type="button" class="secondary">Load more</button>
+          </div>
+          <div class="row">
+            <button id="refresh_history" type="button" class="secondary"><i data-lucide="refresh-cw" aria-hidden="true"></i>Refresh History</button>
+            <button id="download_history" type="button" class="secondary"><i data-lucide="download" aria-hidden="true"></i>Export History</button>
+          </div>
+        </section>
+      </aside>
+    </div>
   </div>
 
+  <!-- Shared live log: collapsible console drawer, reachable from both features -->
+  <div id="console-drawer" class="console-drawer">
+    <div class="console-head">
+      <button id="console-toggle" type="button" aria-expanded="false" aria-controls="console-drawer">
+        <i data-lucide="terminal" aria-hidden="true"></i><span>Live Log</span>
+        <span class="console-chevron" aria-hidden="true"><i data-lucide="chevron-up"></i></span>
+      </button>
+      <button id="clearlogs" type="button" class="secondary console-clear"><i data-lucide="eraser" aria-hidden="true"></i><span>Clear</span></button>
+    </div>
+    <div id="log" aria-live="polite" aria-label="Live download log">No job started yet.</div>
+  </div>
+
+  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
 <script>
   const logEl = document.getElementById("log");
   const jobsEl = document.getElementById("jobs");
@@ -980,7 +1255,9 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
     const isDark = html.getAttribute("data-theme") === "dark";
     if(isDark) html.removeAttribute("data-theme");
     else html.setAttribute("data-theme","dark");
-    document.getElementById("theme-icon").textContent = isDark ? "🌙" : "☀️";
+    const themeIconEl = document.getElementById("theme-icon");
+    themeIconEl.innerHTML = '<i data-lucide="' + (isDark ? "moon" : "sun") + '" aria-hidden="true"></i>';
+    refreshIcons();
   });
 
   // Drag & drop
@@ -1170,6 +1447,7 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
     if(data.job_id){
       appendLog("Started job: "+data.job_id);
       createJobCard(data.job_id, payload.urls);
+      setConsole(true);
       openSSE(data.job_id);
       refreshJobs();
     } else {
@@ -1274,6 +1552,7 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
         return;
       }
       appendLog(`Conversion job ${data.job_id} started. Output folder: ${data.output_folder}`);
+      setConsole(true);
       openSSE(data.job_id);
     } catch(e){
       appendLog("❌ Upload error: " + e);
@@ -1413,6 +1692,63 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
   async function refreshHistory(){
     await loadHistoryPage(true);
   }
+
+
+  // ---- Navbar feature tabs (Download / Convert to MP4) ----
+  const tabDownloadEl = document.getElementById("tab-download");
+  const tabConvertEl = document.getElementById("tab-convert");
+  const viewDownloadEl = document.getElementById("view-download");
+  const viewConvertEl = document.getElementById("view-convert");
+  const activityDownloadEl = document.getElementById("activity-download");
+  const activityConvertEl = document.getElementById("activity-convert");
+
+  function refreshIcons(){
+    if(window.lucide) lucide.createIcons();
+  }
+
+  function switchView(name){
+    const isDownload = name === "download";
+    viewDownloadEl.hidden = !isDownload;
+    viewConvertEl.hidden = isDownload;
+    activityDownloadEl.hidden = !isDownload;
+    activityConvertEl.hidden = isDownload;
+    tabDownloadEl.setAttribute("aria-selected", String(isDownload));
+    tabConvertEl.setAttribute("aria-selected", String(!isDownload));
+    tabDownloadEl.tabIndex = isDownload ? 0 : -1;
+    tabConvertEl.tabIndex = isDownload ? -1 : 0;
+    [isDownload ? viewDownloadEl : viewConvertEl,
+     isDownload ? activityDownloadEl : activityConvertEl].forEach((panel)=>{
+      panel.classList.remove("panel-in");
+      void panel.offsetWidth;  // restart the entrance animation
+      panel.classList.add("panel-in");
+    });
+  }
+
+  tabDownloadEl.addEventListener("click", ()=> switchView("download"));
+  tabConvertEl.addEventListener("click", ()=> switchView("convert"));
+  document.querySelector('[role="tablist"]').addEventListener("keydown", (e)=>{
+    if(e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "Home" && e.key !== "End") return;
+    e.preventDefault();
+    const downloadSelected = tabDownloadEl.getAttribute("aria-selected") === "true";
+    const toDownload = e.key === "Home" ? true
+      : e.key === "End" ? false
+      : !downloadSelected;
+    switchView(toDownload ? "download" : "convert");
+    (toDownload ? tabDownloadEl : tabConvertEl).focus();
+  });
+
+  // ---- Live Log console drawer (shared by both features) ----
+  const consoleDrawerEl = document.getElementById("console-drawer");
+  const consoleToggleEl = document.getElementById("console-toggle");
+  function setConsole(open){
+    consoleDrawerEl.classList.toggle("open", open);
+    consoleToggleEl.setAttribute("aria-expanded", String(open));
+  }
+  consoleToggleEl.addEventListener("click", ()=>{
+    setConsole(!consoleDrawerEl.classList.contains("open"));
+  });
+
+  refreshIcons();
 
   async function boot(){
     refreshJobs();

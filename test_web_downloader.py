@@ -440,5 +440,98 @@ class UploadConversionTests(unittest.TestCase):
         self.assertEqual(client.get("/converted_file/does-not-exist/0").status_code, 404)
 
 
+class IndexHtmlStructureTests(unittest.TestCase):
+    """The redesigned page: navbar-separated features in a 3-column layout.
+
+    Download and Convert are separate tab views (navbar), the live log lives
+    in a shared console drawer, and every pre-existing element id the
+    JavaScript wires up must survive exactly once.
+    """
+
+    REQUIRED_IDS = [
+        "tab-download", "tab-convert", "view-download", "view-convert",
+        "activity-download", "activity-convert", "side-panel", "shared-bar",
+        "console-drawer", "console-toggle",
+        "dropzone", "urls", "platform-chips", "url-validation",
+        "best", "audio_only", "download_playlist", "convert_mp4",
+        "format_code", "base_dir", "choose_clipboard", "list_formats",
+        "start", "batch", "clearlogs", "log",
+        "active-jobs", "active-jobs-empty",
+        "upload-dropzone", "upload_files", "upload-selection",
+        "convert_upload", "upload-results",
+        "jobs", "history", "history-pagination", "history-count",
+        "history_load_more", "refresh_history", "download_history",
+        "theme-toggle", "theme-icon",
+    ]
+
+    def setUp(self):
+        self.html = downloader.app.test_client().get("/").get_data(as_text=True)
+        self.elements = {}   # id -> (tag, attrs)
+        self.ancestors = {}  # id -> set of ancestor ids
+        stack = []
+        void = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                "link", "meta", "source", "track", "wbr"}
+
+        outer = self
+
+        class Parser(__import__("html.parser", fromlist=["HTMLParser"]).HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                element_id = attrs.get("id")
+                if element_id:
+                    outer.elements[element_id] = (tag, attrs)
+                    outer.ancestors[element_id] = {
+                        ancestor for _, ancestor in stack if ancestor
+                    }
+                if tag not in void:
+                    stack.append((tag, element_id))
+
+            def handle_endtag(self, tag):
+                for index in range(len(stack) - 1, -1, -1):
+                    if stack[index][0] == tag:
+                        del stack[index:]
+                        break
+
+        Parser(convert_charrefs=True).feed(self.html)
+
+    def test_every_js_wired_id_exists_exactly_once(self):
+        for element_id in self.REQUIRED_IDS:
+            self.assertIn(element_id, self.elements, element_id)
+            self.assertEqual(
+                self.html.count(f'id="{element_id}"'), 1, element_id
+            )
+
+    def test_navbar_tabs_separate_the_two_features(self):
+        tab_download = self.elements["tab-download"][1]
+        tab_convert = self.elements["tab-convert"][1]
+        self.assertEqual(tab_download["role"], "tab")
+        self.assertEqual(tab_download["aria-selected"], "true")
+        self.assertEqual(tab_download["aria-controls"], "view-download")
+        self.assertEqual(tab_convert["role"], "tab")
+        self.assertEqual(tab_convert["aria-selected"], "false")
+        self.assertEqual(tab_convert["aria-controls"], "view-convert")
+        # Download is the landing view; Convert starts hidden.
+        self.assertIn("hidden", self.elements["view-convert"][1])
+        self.assertIn("hidden", self.elements["activity-convert"][1])
+        self.assertNotIn("hidden", self.elements["view-download"][1])
+
+    def test_convert_form_is_not_stacked_inside_download_view(self):
+        self.assertIn("view-convert", self.ancestors["upload-dropzone"])
+        self.assertNotIn("view-download", self.ancestors["upload-dropzone"])
+        self.assertIn("view-download", self.ancestors["urls"])
+        self.assertIn("activity-convert", self.ancestors["upload-results"])
+        self.assertIn("activity-download", self.ancestors["active-jobs"])
+
+    def test_shared_panels_stay_outside_the_tab_views(self):
+        self.assertIn("shared-bar", self.ancestors["base_dir"])
+        self.assertIn("console-drawer", self.ancestors["log"])
+        self.assertIn("console-drawer", self.ancestors["clearlogs"])
+        self.assertIn("side-panel", self.ancestors["jobs"])
+        self.assertIn("side-panel", self.ancestors["history"])
+        toggle = self.elements["console-toggle"][1]
+        self.assertEqual(toggle["aria-expanded"], "false")
+        self.assertEqual(toggle["aria-controls"], "console-drawer")
+
+
 if __name__ == "__main__":
     unittest.main()
