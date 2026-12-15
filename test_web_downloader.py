@@ -1,9 +1,12 @@
+import io
 import json
 import queue
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -223,6 +226,218 @@ class DownloadTaskTests(unittest.TestCase):
         self.assertEqual(
             (platform_folder / "Example_video123.webm").read_bytes(), b"second download"
         )
+
+
+class UploadConversionTests(unittest.TestCase):
+    """Uploading an existing video file and converting it to MP4."""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.base_dir = Path(self.temp_dir.name) / "downloads"
+        self.upload_dir = Path(self.temp_dir.name) / "uploads"
+        self.upload_dir.mkdir()
+        self.output_folder = self.base_dir / "Uploads"
+        for target in (downloader.jobs, downloader.job_status):
+            patcher = mock.patch.dict(target, {}, clear=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def make_saved_file(self, original_name="My Clip.webm", content=b"uploaded webm"):
+        upload_path = self.upload_dir / (uuid.uuid4().hex + ".webm")
+        upload_path.write_bytes(content)
+        return {"temp_path": str(upload_path), "original_name": original_name}
+
+    def start_job(self, job_id="upload-job"):
+        downloader.jobs[job_id] = queue.Queue()
+        downloader.job_status[job_id] = {
+            "status": "running",
+            "urls": [],
+            "kind": "upload_conversion",
+            "options": {},
+            "retries_left": 0,
+            "converted": [],
+            "failed": [],
+        }
+        return job_id
+
+    def drain(self, job_id="upload-job"):
+        messages = []
+        while True:
+            message = downloader.jobs[job_id].get_nowait()
+            if message is None:
+                return messages
+            messages.append(message)
+
+    def test_conversion_writes_mp4_to_uploads_folder_and_cleans_temp_files(self):
+        saved = [self.make_saved_file()]
+
+        def successful_conversion(input_path, output_path):
+            Path(output_path).write_bytes(b"converted video")
+            return True, None
+
+        with mock.patch.object(downloader, "convert_to_mp4", side_effect=successful_conversion):
+            downloader.run_upload_conversion(
+                self.start_job(), saved, str(self.upload_dir), str(self.output_folder)
+            )
+
+        output = self.output_folder / "My_Clip.mp4"
+        self.assertEqual(output.read_bytes(), b"converted video")
+        self.assertEqual(downloader.job_status["upload-job"]["status"], "done")
+        self.assertEqual(downloader.job_status["upload-job"]["converted"], [str(output)])
+        self.assertEqual(downloader.job_status["upload-job"]["failed"], [])
+        self.assertFalse(Path(saved[0]["temp_path"]).exists())
+        messages = self.drain()
+        self.assertIn(f"✅ Saved: {output}", messages)
+        self.assertIn("=== UPLOAD CONVERSION FINISHED: 1 converted, 0 failed ===", messages)
+
+    def test_existing_mp4_is_never_overwritten(self):
+        self.output_folder.mkdir(parents=True)
+        existing = self.output_folder / "My_Clip.mp4"
+        existing.write_bytes(b"existing")
+
+        with mock.patch.object(
+            downloader, "convert_to_mp4",
+            side_effect=lambda i, o: (Path(o).write_bytes(b"new"), (True, None))[1],
+        ):
+            downloader.run_upload_conversion(
+                self.start_job(), [self.make_saved_file()],
+                str(self.upload_dir), str(self.output_folder),
+            )
+
+        self.assertEqual(existing.read_bytes(), b"existing")
+        self.assertEqual(downloader.job_status["upload-job"]["converted"],
+                         [str(self.output_folder / "My_Clip_1.mp4")])
+
+    def test_failure_keeps_job_done_and_reports_error(self):
+        saved = [self.make_saved_file("broken.webm")]
+
+        with mock.patch.object(downloader, "convert_to_mp4", return_value=(False, "invalid codec")):
+            downloader.run_upload_conversion(
+                self.start_job(), saved, str(self.upload_dir), str(self.output_folder)
+            )
+
+        status = downloader.job_status["upload-job"]
+        self.assertEqual(status["status"], "done")
+        self.assertEqual(status["converted"], [])
+        self.assertEqual(status["failed"], [{"name": "broken.webm", "error": "invalid codec"}])
+        self.assertEqual(list(self.output_folder.glob("*.mp4")), [])
+        self.assertFalse(Path(saved[0]["temp_path"]).exists())
+        self.assertTrue(any("invalid codec" in m for m in self.drain()))
+
+    def test_missing_ffmpeg_fails_without_calling_converter(self):
+        saved = [self.make_saved_file("clip.webm")]
+        converter = mock.Mock()
+
+        with mock.patch.object(downloader, "FFMPEG_PATH", None), \
+                mock.patch.object(downloader, "convert_to_mp4", converter):
+            downloader.run_upload_conversion(
+                self.start_job(), saved, str(self.upload_dir), str(self.output_folder)
+            )
+
+        converter.assert_not_called()
+        status = downloader.job_status["upload-job"]
+        self.assertEqual(status["status"], "done")
+        self.assertIn("ffmpeg not found", status["failed"][0]["error"])
+        self.assertFalse(Path(saved[0]["temp_path"]).exists())
+
+    def test_client_filename_cannot_escape_uploads_folder(self):
+        saved = [self.make_saved_file("../../evil.webm")]
+
+        with mock.patch.object(
+            downloader, "convert_to_mp4",
+            side_effect=lambda i, o: (Path(o).write_bytes(b"x"), (True, None))[1],
+        ):
+            downloader.run_upload_conversion(
+                self.start_job(), saved, str(self.upload_dir), str(self.output_folder)
+            )
+
+        self.assertEqual(downloader.job_status["upload-job"]["converted"],
+                         [str(self.output_folder / "evil.mp4")])
+        self.assertEqual(list(self.base_dir.rglob("*.mp4")), [self.output_folder / "evil.mp4"])
+
+    def wait_for_job(self, job_id, timeout=10.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if downloader.job_status.get(job_id, {}).get("status") == "done":
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_upload_route_converts_webm_end_to_end(self):
+        client = downloader.app.test_client()
+
+        def successful_conversion(input_path, output_path):
+            Path(output_path).write_bytes(Path(input_path).read_bytes() + b" -> mp4")
+            return True, None
+
+        with mock.patch.object(downloader, "convert_to_mp4", side_effect=successful_conversion):
+            resp = client.post(
+                "/convert_upload",
+                data={
+                    "base_dir": str(self.base_dir),
+                    "video": (io.BytesIO(b"uploaded webm"), "Holiday Clip.webm"),
+                },
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(resp.status_code, 200, resp.get_data(as_text=True))
+            payload = resp.get_json()
+            self.assertTrue(payload["ok"])
+            self.assertTrue(self.wait_for_job(payload["job_id"]))
+
+            result = client.get(f"/convert_result/{payload['job_id']}").get_json()
+
+        self.assertEqual(result["status"], "done")
+        self.assertEqual([item["name"] for item in result["converted"]], ["Holiday_Clip.mp4"])
+        converted_path = Path(result["converted"][0]["path"])
+        self.assertEqual(converted_path.read_bytes(), b"uploaded webm -> mp4")
+        self.assertTrue(converted_path.is_relative_to(self.output_folder))
+
+        download = client.get(f"/converted_file/{payload['job_id']}/0")
+        self.assertEqual(download.status_code, 200)
+        self.assertEqual(download.data, b"uploaded webm -> mp4")
+        download.close()
+        self.assertFalse(list(self.upload_dir.iterdir()))
+
+    def test_upload_route_rejects_unsupported_extension(self):
+        client = downloader.app.test_client()
+        resp = client.post(
+            "/convert_upload",
+            data={"video": (io.BytesIO(b"hello"), "notes.txt")},
+            content_type="multipart/form-data",
+        )
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("unsupported", resp.get_json()["error"].lower())
+        self.assertEqual(downloader.jobs, {})
+
+    def test_upload_route_rejects_empty_upload(self):
+        client = downloader.app.test_client()
+        resp = client.post("/convert_upload", data={}, content_type="multipart/form-data")
+
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(downloader.jobs, {})
+
+    def test_upload_route_reports_missing_ffmpeg(self):
+        client = downloader.app.test_client()
+        with mock.patch.object(downloader, "FFMPEG_PATH", None):
+            resp = client.post(
+                "/convert_upload",
+                data={"video": (io.BytesIO(b"webm"), "clip.webm")},
+                content_type="multipart/form-data",
+            )
+
+        self.assertEqual(resp.status_code, 503)
+        self.assertIn("ffmpeg", resp.get_json()["error"])
+        self.assertEqual(downloader.jobs, {})
+
+    def test_converted_file_route_rejects_unknown_index(self):
+        client = downloader.app.test_client()
+        job_id = self.start_job()
+        downloader.job_status[job_id]["status"] = "done"
+
+        self.assertEqual(client.get(f"/converted_file/{job_id}/0").status_code, 404)
+        self.assertEqual(client.get("/converted_file/does-not-exist/0").status_code, 404)
 
 
 if __name__ == "__main__":

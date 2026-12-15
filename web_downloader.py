@@ -39,12 +39,21 @@ DEFAULT_RETRIES = 2
 HTTP_CHUNK_SIZE = 10 * 1024 * 1024
 # Maximum time allowed for a single ffmpeg conversion (seconds).
 CONVERSION_TIMEOUT = 60 * 60
+# Video containers accepted for the "convert an existing file to MP4" feature.
+UPLOAD_VIDEO_EXTENSIONS = {
+    ".webm", ".mkv", ".mov", ".avi", ".m4v", ".flv",
+    ".wmv", ".mpg", ".mpeg", ".ts", ".ogv",
+}
+# Upper bound for one upload request (bytes). The Flask dev server rejects
+# anything larger before it is written to disk.
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024 * 1024
 # ----------------------------
 
 # FFmpeg path for post-download conversion
 FFMPEG_PATH = shutil.which("ffmpeg")
 
 app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
 # In-memory structures
 jobs = {}             # job_id -> queue.Queue of messages
 job_status = {}       # job_id -> {status, urls, options, retries_left}
@@ -229,6 +238,72 @@ def convert_to_mp4(input_path, output_path):
                 os.remove(tmp_output_path)
             except OSError:
                 pass
+
+# ----------------------------
+# Uploaded-file conversion
+# ----------------------------
+def is_supported_upload(filename):
+    """True when the client filename extension is one the converter accepts."""
+    return Path(filename or "").suffix.lower() in UPLOAD_VIDEO_EXTENSIONS
+
+
+def run_upload_conversion(job_id, saved_files, temp_dir, output_folder):
+    """
+    Convert already-uploaded video files to MP4, streaming progress to the job
+    queue so the existing SSE log endpoint can display it.
+
+    saved_files: [{"temp_path": str, "original_name": str}]
+    temp_dir:    directory holding the temporary uploads; always removed.
+    """
+    q = jobs.get(job_id)
+    status = job_status.get(job_id)
+
+    def log(message):
+        if q is not None:
+            q.put(message)
+
+    converted = []
+    failed = []
+    try:
+        os.makedirs(output_folder, exist_ok=True)
+        for item in saved_files:
+            name = item["original_name"]
+            log(f"⬆️ Received: {name}")
+
+            if not FFMPEG_PATH:
+                error = "ffmpeg not found in PATH; cannot convert"
+                failed.append({"name": name, "error": error})
+                log(f"❌ Conversion failed: {name} — {error}")
+                continue
+
+            stem = Path(name).stem or "video"
+            filename = sanitize_filename(stem, "mp4", output_folder)
+            target = deduplicate_path(os.path.join(output_folder, filename))
+            log(f"🎬 Converting {name} → {os.path.basename(target)}")
+
+            ok, error = convert_to_mp4(item["temp_path"], target)
+            if ok:
+                converted.append(target)
+                log(f"✅ Saved: {target}")
+            else:
+                failed.append({"name": name, "error": error})
+                log(f"❌ Conversion failed: {name} — {error}")
+    except Exception as e:
+        # A conversion job must never leave the UI waiting forever.
+        failed.append({"name": "upload", "error": str(e)})
+        log(f"❌ Upload conversion error: {e}")
+    finally:
+        if status is not None:
+            status["converted"] = converted
+            status["failed"] = failed
+            status["status"] = "done"
+        log(
+            f"=== UPLOAD CONVERSION FINISHED: {len(converted)} converted, "
+            f"{len(failed)} failed ==="
+        )
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        if q is not None:
+            q.put(None)
 
 # ----------------------------
 # Worker & download logic
@@ -805,6 +880,19 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
         <div id="active-jobs">
           <div class="empty-state" id="active-jobs-empty">No active jobs.</div>
         </div>
+
+        <h3>Convert an existing video to MP4</h3>
+        <div class="small">Already have a video (for example a <code>.webm</code> downloaded with another app)? Upload it here and it is converted to MP4 with ffmpeg. Results are saved to <code>&lt;output folder&gt;/Uploads</code>; your original file stays untouched.</div>
+
+        <div class="dropzone" id="upload-dropzone" role="button" tabindex="0" aria-label="Drop video files here or click to choose files">Drop video files here or click to choose files</div>
+        <input type="file" id="upload_files" multiple accept=".webm,.mkv,.mov,.avi,.m4v,.flv,.wmv,.mpg,.mpeg,.ts,.ogv,video/*" hidden>
+        <div class="small" id="upload-selection">No files selected.</div>
+
+        <div class="controls">
+          <button id="convert_upload" type="button">Convert Uploaded Files to MP4</button>
+        </div>
+
+        <div id="upload-results" class="flexcol"></div>
       </section>
     </main>
 
@@ -1109,6 +1197,89 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
 
   document.getElementById("clearlogs").addEventListener("click", ()=> clearLog());
 
+  // ---- Upload an existing video and convert it to MP4 ----
+  const uploadInput = document.getElementById("upload_files");
+  const uploadDrop = document.getElementById("upload-dropzone");
+  const uploadSelection = document.getElementById("upload-selection");
+  const uploadResults = document.getElementById("upload-results");
+
+  function describeUploads(){
+    const files = Array.from(uploadInput.files || []);
+    uploadSelection.textContent = files.length
+      ? files.map(f => `${f.name} (${(f.size / 1048576).toFixed(1)} MB)`).join(", ")
+      : "No files selected.";
+  }
+
+  uploadDrop.addEventListener("click", ()=> uploadInput.click());
+  uploadDrop.addEventListener("keydown", (ev)=>{
+    if(ev.key === "Enter" || ev.key === " "){ ev.preventDefault(); uploadInput.click(); }
+  });
+  uploadInput.addEventListener("change", describeUploads);
+  uploadDrop.addEventListener("dragover", (ev)=>{ ev.preventDefault(); uploadDrop.classList.add("drag-over"); });
+  uploadDrop.addEventListener("dragleave", (ev)=>{ ev.preventDefault(); uploadDrop.classList.remove("drag-over"); });
+  uploadDrop.addEventListener("drop", (ev)=>{
+    ev.preventDefault();
+    uploadDrop.classList.remove("drag-over");
+    if(ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length){
+      uploadInput.files = ev.dataTransfer.files;
+      describeUploads();
+    }
+  });
+
+  // Rendered once a conversion job finishes; silently does nothing for
+  // download jobs, which have no converted files.
+  async function renderUploadResults(jobId){
+    try {
+      const resp = await fetch("/convert_result/" + encodeURIComponent(jobId));
+      if(!resp.ok) return;
+      const data = await resp.json();
+      const converted = data.converted || [];
+      const failed = data.failed || [];
+      if(!converted.length && !failed.length) return;
+      let html = "";
+      if(converted.length){
+        html += "<div><strong>Converted files</strong></div>";
+        converted.forEach(item=>{
+          html += `<div class="job-item"><div class="job-item-info"><div><a href="/converted_file/${encodeURIComponent(jobId)}/${item.index}">${escapeHtml(item.name)}</a></div><div class="small">${escapeHtml(item.path)}</div></div></div>`;
+        });
+      }
+      if(failed.length){
+        html += "<div><strong>Failed</strong></div>";
+        failed.forEach(item=>{
+          html += `<div class="error-inline" style="display:block">${escapeHtml(item.name)} — ${escapeHtml(item.error)}</div>`;
+        });
+      }
+      uploadResults.innerHTML = html;
+    } catch(e){ /* results are optional; the log already has the details */ }
+  }
+
+  document.getElementById("convert_upload").addEventListener("click", async ()=>{
+    const files = Array.from(uploadInput.files || []);
+    if(!files.length){
+      appendLog("Choose at least one video file to convert.");
+      return;
+    }
+    const fd = new FormData();
+    files.forEach(f => fd.append("video", f, f.name));
+    fd.append("base_dir", (document.getElementById("base_dir").value || "").trim() || {{ default_base | tojson }});
+    uploadResults.innerHTML = "";
+    appendLog(`Uploading ${files.length} file(s) for MP4 conversion...`);
+    try {
+      const resp = await fetch("/convert_upload", { method:"POST", body: fd });
+      const data = await resp.json().catch(()=>({}));
+      if(!resp.ok || !data.ok){
+        const message = data.error || "Upload failed";
+        appendLog("❌ " + message);
+        alert(message);
+        return;
+      }
+      appendLog(`Conversion job ${data.job_id} started. Output folder: ${data.output_folder}`);
+      openSSE(data.job_id);
+    } catch(e){
+      appendLog("❌ Upload error: " + e);
+    }
+  });
+
   // Export history
   document.getElementById("download_history").addEventListener("click", ()=> {
     window.location = "/export_history";
@@ -1141,6 +1312,7 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
           sse.close();
           refreshJobs();
           refreshHistory();
+          renderUploadResults(job_id);
         } else {
           appendLog(data.msg);
           updateJobCard(currentJob, data.msg);
@@ -1164,7 +1336,8 @@ https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
       data.jobs.forEach(j=>{
         const div = document.createElement("div");
         div.className = "job-item";
-        div.innerHTML = `<div class="job-item-info"><div><strong>${j.id}</strong></div><div class="small">${j.status} • ${j.urls.length} urls</div></div>
+        const detail = j.kind === "upload_conversion" ? "upload → MP4" : `${j.urls.length} urls`;
+        div.innerHTML = `<div class="job-item-info"><div><strong>${j.id}</strong></div><div class="small">${j.status} • ${detail}</div></div>
                          <div><button type="button" onclick="startStream('${j.id}')" aria-label="View live log for job ${j.id}">View</button></div>`;
         jobsEl.appendChild(div);
       });
@@ -1288,7 +1461,7 @@ def pending_jobs():
     for jid, meta in job_status.items():
         if meta.get("status") == "done":
             continue
-        arr.append({"id": jid, "status": meta.get("status","queued"), "urls": meta.get("urls",[])})
+        arr.append({"id": jid, "status": meta.get("status","queued"), "urls": meta.get("urls",[]), "kind": meta.get("kind","download")})
     return {"jobs": arr}
 
 @app.route("/stream/<job_id>")
@@ -1390,6 +1563,105 @@ def cleanup_temp():
                 except Exception:
                     pass
     return {"removed": removed}
+
+@app.errorhandler(413)
+def upload_too_large(error):
+    limit_gb = MAX_UPLOAD_BYTES // (1024 ** 3)
+    return {"ok": False, "error": f"Upload exceeds the {limit_gb} GB limit"}, 413
+
+@app.route("/convert_upload", methods=["POST"])
+def convert_upload():
+    """Accept an existing video file and convert it to MP4 in the background."""
+    files = [f for f in request.files.getlist("video") if f and f.filename]
+    if not files:
+        return {"ok": False, "error": "No video file provided"}, 400
+
+    unsupported = [f.filename for f in files if not is_supported_upload(f.filename)]
+    if unsupported:
+        allowed = ", ".join(sorted(UPLOAD_VIDEO_EXTENSIONS))
+        return {
+            "ok": False,
+            "error": f"Unsupported file type: {', '.join(unsupported)}. Allowed: {allowed}",
+        }, 400
+
+    if not FFMPEG_PATH:
+        return {"ok": False, "error": "ffmpeg not found in PATH; cannot convert"}, 503
+
+    base_dir = (request.form.get("base_dir") or DEFAULT_BASE_SAVE).strip() or DEFAULT_BASE_SAVE
+    try:
+        output_folder = build_save_folder(base_dir, "Uploads")
+    except OSError as e:
+        return {"ok": False, "error": f"Cannot create output folder: {e}"}, 400
+    if not os.access(output_folder, os.W_OK):
+        return {"ok": False, "error": f"Output folder is not writable: {output_folder}"}, 400
+
+    temp_dir = tempfile.mkdtemp(prefix="web_downloader_upload_")
+    saved_files = []
+    try:
+        for upload in files:
+            # The client filename is only a display name and output stem: the
+            # temporary path is generated here so it cannot escape the folder.
+            ext = Path(upload.filename).suffix.lower()
+            temp_path = os.path.join(temp_dir, uuid.uuid4().hex + ext)
+            upload.save(temp_path)
+            saved_files.append({
+                "temp_path": temp_path,
+                "original_name": os.path.basename(upload.filename),
+            })
+    except (OSError, ValueError) as e:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return {"ok": False, "error": f"Could not store upload: {e}"}, 500
+
+    job_id = str(uuid.uuid4())
+    jobs[job_id] = queue.Queue()
+    job_status[job_id] = {
+        "status": "running",
+        "urls": [],
+        "kind": "upload_conversion",
+        "options": {"base_dir": base_dir},
+        "retries_left": 0,
+        "converted": [],
+        "failed": [],
+    }
+    threading.Thread(
+        target=run_upload_conversion,
+        args=(job_id, saved_files, temp_dir, output_folder),
+        daemon=True,
+    ).start()
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "files": [item["original_name"] for item in saved_files],
+        "output_folder": output_folder,
+    }
+
+@app.route("/convert_result/<job_id>")
+def convert_result(job_id):
+    status = job_status.get(job_id)
+    if status is None or status.get("kind") != "upload_conversion":
+        return {"error": "Job not found"}, 404
+    converted = [
+        {"index": index, "name": os.path.basename(path), "path": path}
+        for index, path in enumerate(status.get("converted") or [])
+    ]
+    return {
+        "status": status.get("status", "unknown"),
+        "converted": converted,
+        "failed": status.get("failed") or [],
+    }
+
+@app.route("/converted_file/<job_id>/<int:index>")
+def converted_file(job_id, index):
+    status = job_status.get(job_id)
+    if status is None or status.get("kind") != "upload_conversion":
+        return {"error": "Job not found"}, 404
+    converted = status.get("converted") or []
+    if index < 0 or index >= len(converted):
+        return {"error": "Converted file not found"}, 404
+    path = converted[index]
+    if not os.path.isfile(path):
+        return {"error": "Converted file is no longer on disk"}, 404
+    return send_file(path, as_attachment=True, download_name=os.path.basename(path))
 
 if __name__ == "__main__":
     print(f"Starting Web Downloader C3. Default save folder: {DEFAULT_BASE_SAVE}")
