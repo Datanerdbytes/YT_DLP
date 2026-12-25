@@ -333,7 +333,36 @@ def run_upload_conversion(job_id, saved_files, temp_dir, output_folder):
 # ----------------------------
 # Worker & download logic
 # ----------------------------
+class DownloadCancelled(Exception):
+    """Raised inside yt-dlp hooks when a user cancels an active download."""
+
+
+def is_job_cancelled(job_id):
+    meta = job_status.get(job_id)
+    if not meta:
+        return False
+    event = meta.get("cancel_event")
+    return bool(meta.get("cancelled") or (event is not None and event.is_set()))
+
+
+def cleanup_partial_files(save_folder, vid_id):
+    """Remove leftover partial (.part/.ytdl) files for a video id."""
+    if not vid_id:
+        return
+    try:
+        for fname in os.listdir(save_folder):
+            if fname.startswith(vid_id) and (fname.endswith(".part") or fname.endswith(".ytdl")):
+                try:
+                    os.remove(os.path.join(save_folder, fname))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def progress_hook(d, job_id):
+    if is_job_cancelled(job_id):
+        raise DownloadCancelled("Download cancelled by user.")
     q = jobs.get(job_id)
     if q is None:
         return
@@ -397,7 +426,12 @@ def download_task(job_id):
     q.put(f"JOB STARTED: {len(urls)} URL(s) in queue. Options: {options}")
 
     results = []
+    cancelled = False
     for idx, url in enumerate(urls, start=1):
+        if is_job_cancelled(job_id):
+            cancelled = True
+            results.append({"url": url, "cancelled": True})
+            break
         q.put(f"[{idx}/{len(urls)}] Starting: {url}")
         platform = detect_platform(url)
         save_folder = build_save_folder(base_dir, platform)
@@ -446,12 +480,18 @@ def download_task(job_id):
         info = None
         vid_id = ""
 
-        while attempt <= retry_allowed and not success:
+        while attempt <= retry_allowed and not success and not cancelled:
             attempt += 1
+            title = ""
+            actual = None
             try:
+                if is_job_cancelled(job_id):
+                    raise DownloadCancelled("Download cancelled by user.")
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     q.put("Fetching metadata...")
                     info = ydl.extract_info(url, download=False)
+                    if is_job_cancelled(job_id):
+                        raise DownloadCancelled("Download cancelled by user.")
                     title = info.get("title") or info.get("id") or "video"
                     vid_id = str(info.get("id") or "")
                     if not meta.get("title"):
@@ -460,6 +500,9 @@ def download_task(job_id):
                     q.put("Downloading...")
                     # perform download
                     ydl.download([url])
+
+                if is_job_cancelled(job_id):
+                    raise DownloadCancelled("Download cancelled by user.")
 
                 # locate file by id
                 actual = find_downloaded_file_by_id(save_folder, vid_id)
@@ -476,6 +519,14 @@ def download_task(job_id):
 
                 final_path = deduplicate_path(final_path, vid_id)
                 shutil.move(actual, final_path)
+                actual = None
+
+                if is_job_cancelled(job_id):
+                    try:
+                        os.remove(final_path)
+                    except OSError:
+                        pass
+                    raise DownloadCancelled("Download cancelled by user.")
 
                 # Post-download conversion to MP4
                 convert_warning = None
@@ -514,39 +565,59 @@ def download_task(job_id):
                 results.append(result_entry)
                 success = True
 
+            except DownloadCancelled:
+                cancelled = True
+                if actual and os.path.exists(actual):
+                    try:
+                        os.remove(actual)
+                    except OSError:
+                        pass
+                cleanup_partial_files(save_folder, vid_id)
+                entry = {"url": url, "cancelled": True}
+                if title:
+                    entry["title"] = title
+                results.append(entry)
+                q.put("Download cancelled by user.")
+                break
+
             except Exception as e:
+                if is_job_cancelled(job_id):
+                    cancelled = True
+                    cleanup_partial_files(save_folder, vid_id)
+                    entry = {"url": url, "cancelled": True}
+                    if title:
+                        entry["title"] = title
+                    results.append(entry)
+                    q.put("Download cancelled by user.")
+                    break
                 last_err = str(e)
                 q.put(f"❌ ERROR (attempt {attempt}/{retry_allowed+1}): {last_err}")
-                # cleanup partial files (.part) for this id
-                try:
-                    if vid_id:
-                        for fname in os.listdir(save_folder):
-                            if fname.startswith(vid_id) and fname.endswith(".part"):
-                                try:
-                                    os.remove(os.path.join(save_folder, fname))
-                                except Exception:
-                                    pass
-                except Exception:
-                    pass
+                cleanup_partial_files(save_folder, vid_id)
                 # small backoff
                 time.sleep(1)
 
+        if cancelled:
+            break
         if not success:
             results.append({"url": url, "error": last_err})
 
-    q.put("=== JOB COMPLETE ===")
+    if cancelled:
+        q.put("=== JOB CANCELLED ===")
+        final_status = "cancelled"
+    else:
+        q.put("=== JOB COMPLETE ===")
+        final_status = "done"
     # store history
     history_entry = {
         "id": job_id,
         "timestamp": int(time.time()),
         "options": options,
-        "results": results
+        "results": results,
     }
     save_history(history_entry)
-    # send sentinel None to indicate finished
+    # mark job_status finished before signalling SSE stream EOF
+    job_status[job_id]["status"] = final_status
     q.put(None)
-    # mark job_status done
-    job_status[job_id]["status"] = "done"
 
 # Manager thread consumes pending_queue and launches download_task threads
 def manager_worker():
@@ -555,7 +626,10 @@ def manager_worker():
             job_id = pending_queue.get()
             if job_id is None:
                 break
-            job_status[job_id]["status"] = "running"
+            meta = job_status.get(job_id)
+            if not meta or is_job_cancelled(job_id) or meta.get("status") in ("done", "cancelled"):
+                continue
+            meta["status"] = "running"
             t = threading.Thread(target=download_task, args=(job_id,), daemon=True)
             t.start()
             time.sleep(0.2)
@@ -1180,6 +1254,16 @@ INDEX_HTML = r"""
     .btn-ghost:hover:not(:disabled) {
       background: var(--surface-subtle);
       color: var(--ink);
+    }
+
+    .btn-danger-outline {
+      background: transparent;
+      color: var(--danger-text);
+      border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+    }
+    .btn-danger-outline:hover:not(:disabled) {
+      background: var(--danger-soft);
+      border-color: var(--danger);
     }
 
     .btn-sm {
@@ -2405,6 +2489,8 @@ INDEX_HTML = r"""
       if (status === "running") return { cls: "running", label: "Running" };
       if (status === "downloading") return { cls: "running", label: "Downloading" };
       if (status === "processing") return { cls: "running", label: "Finalizing" };
+      if (status === "cancelling") return { cls: "warning", label: "Cancelling" };
+      if (status === "cancelled") return { cls: "queued", label: "Cancelled" };
       if (status === "done") return { cls: "done", label: "Saved" };
       if (status === "partial") return { cls: "warning", label: "Partial" };
       if (status === "error") return { cls: "error", label: "Failed" };
@@ -2452,6 +2538,11 @@ INDEX_HTML = r"""
           `<div class="job-error-text">${escapeHtml(e)}</div>`
         ).join("");
         const showBar = job.status !== "queued" || job.progress > 0;
+        const canCancel = job.kind !== "upload_conversion"
+          && ["queued", "running", "downloading", "processing", "cancelling"].includes(job.status);
+        const cancelBtnHtml = canCancel
+          ? `<button type="button" class="btn btn-danger-outline btn-sm" data-cancel-job="${escapeHtml(job.id)}" ${job.status === "cancelling" ? "disabled" : ""}>${job.status === "cancelling" ? "Cancelling..." : "Cancel"}</button>`
+          : "";
         return `<article class="job-card" data-job-id="${escapeHtml(job.id)}">
           <div class="job-card-head">
             <div style="min-width:0;flex:1;">
@@ -2470,16 +2561,71 @@ INDEX_HTML = r"""
           ${errHtml}
           <div class="job-foot">
             <span class="mono" style="font-size:11px;color:var(--ink-muted);">#${escapeHtml(job.id.slice(0, 8))}</span>
-            <button type="button" class="btn btn-secondary btn-sm" data-stream-job="${escapeHtml(job.id)}">View log</button>
+            <div class="row" style="gap:6px;">
+              ${cancelBtnHtml}
+              <button type="button" class="btn btn-secondary btn-sm" data-stream-job="${escapeHtml(job.id)}">View log</button>
+            </div>
           </div>
         </article>`;
       }).join("");
+    }
+
+    async function cancelJob(jobId) {
+      const job = jobData.get(jobId);
+      const prevStatus = job ? job.status : "running";
+      if (job) {
+        job.status = "cancelling";
+        job.speed = "";
+        job.eta = "";
+        renderQueue();
+      }
+      try {
+        const resp = await fetch("/cancel_job/" + encodeURIComponent(jobId), { method: "POST" });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) {
+          if (job && job.status === "cancelling") {
+            job.status = prevStatus;
+            renderQueue();
+          }
+          showToast(data.error || "Could not cancel download.", "error");
+          return;
+        }
+        if (data.status === "cancelled") {
+          if (job) {
+            job.status = "cancelled";
+            job.speed = "";
+            job.eta = "";
+            renderQueue();
+          }
+          showToast("Download cancelled.", "info");
+          refreshHistory();
+        } else if (data.already_finished) {
+          if (job && job.status === "cancelling") {
+            job.status = data.status || "done";
+            renderQueue();
+          }
+          showToast("Download already finished.", "info");
+        } else {
+          showToast("Cancelling download...", "info");
+        }
+      } catch (e) {
+        if (job && job.status === "cancelling") {
+          job.status = prevStatus;
+          renderQueue();
+        }
+        showToast("Could not reach server to cancel download.", "error");
+      }
     }
 
     activeJobsEl.addEventListener("click", (ev) => {
       const copyBtn = ev.target.closest("[data-copy-path]");
       if (copyBtn) {
         copyToClipboard(copyBtn.getAttribute("data-copy-path"));
+        return;
+      }
+      const cancelBtn = ev.target.closest("[data-cancel-job]");
+      if (cancelBtn) {
+        cancelJob(cancelBtn.getAttribute("data-cancel-job"));
         return;
       }
       const streamBtn = ev.target.closest("[data-stream-job]");
@@ -2566,6 +2712,23 @@ INDEX_HTML = r"""
         job.speed = "";
         job.eta = "";
         job.status = "error";
+        renderQueue();
+        return;
+      }
+
+      if (msg === "Cancellation requested...") {
+        job.status = "cancelling";
+        job.speed = "";
+        job.eta = "";
+        renderQueue();
+        return;
+      }
+
+      if (msg === "=== JOB CANCELLED ===") {
+        job.speed = "";
+        job.eta = "";
+        job.status = "cancelled";
+        announce("Download cancelled.");
         renderQueue();
         return;
       }
@@ -2895,12 +3058,15 @@ INDEX_HTML = r"""
 
       const hasError = results.some((r) => r.error);
       const hasSaved = results.some((r) => r.saved);
+      const hasCancelled = results.some((r) => r.cancelled);
       const hasWarning = results.some((r) => r.conversion_warning);
       const badgeCls = hasError && !hasSaved ? "error"
-        : (hasError || hasWarning) ? "warning"
+        : hasCancelled && !hasSaved && !hasError ? "queued"
+        : (hasError || hasWarning || hasCancelled) ? "warning"
         : "done";
       const badgeLabel = hasError && !hasSaved ? "Failed"
-        : hasError && hasSaved ? "Partial"
+        : hasCancelled && !hasSaved && !hasError ? "Cancelled"
+        : (hasError || hasCancelled) && hasSaved ? "Partial"
         : hasWarning ? "Warning"
         : "Saved";
 
@@ -2909,6 +3075,9 @@ INDEX_HTML = r"""
       ).join("");
 
       const itemsHtml = results.map((r) => {
+        if (r.cancelled) {
+          return `<div class="history-time">${escapeHtml(r.title || r.url || "Item")}: cancelled</div>`;
+        }
         if (r.error) {
           return `<div class="history-error">${escapeHtml(r.title || r.url || "Item")}: ${escapeHtml(r.error)}</div>`;
         }
@@ -3102,7 +3271,14 @@ def start_job():
     }
     job_id = str(uuid.uuid4())
     jobs[job_id] = queue.Queue()
-    job_status[job_id] = {"status":"queued", "urls": urls, "options": options, "retries_left": DEFAULT_RETRIES}
+    job_status[job_id] = {
+        "status": "queued",
+        "urls": urls,
+        "options": options,
+        "retries_left": DEFAULT_RETRIES,
+        "cancel_event": threading.Event(),
+        "cancelled": False,
+    }
     # immediately enqueue to pending manager
     ensure_manager_started()
     pending_queue.put(job_id)
@@ -3113,16 +3289,50 @@ def queue_job():
     # like start_job but don't open SSE immediately; same as start_job on server
     return start_job()
 
+@app.route("/cancel_job/<job_id>", methods=["POST"])
+def cancel_job(job_id):
+    meta = job_status.get(job_id)
+    if not meta:
+        return {"ok": False, "error": "Job not found"}, 404
+    if meta.get("kind") == "upload_conversion":
+        return {"ok": False, "error": "Upload conversions cannot be cancelled once started"}, 400
+    status = meta.get("status")
+    if status in ("done", "cancelled"):
+        return {"ok": True, "status": status, "already_finished": True}
+
+    meta["cancelled"] = True
+    event = meta.get("cancel_event")
+    if event is not None:
+        event.set()
+
+    q = jobs.get(job_id)
+    if status == "queued":
+        meta["status"] = "cancelled"
+        save_history({
+            "id": job_id,
+            "timestamp": int(time.time()),
+            "options": meta.get("options", {}),
+            "results": [{"url": u, "cancelled": True} for u in meta.get("urls", [])],
+        })
+        if q is not None:
+            q.put("=== JOB CANCELLED ===")
+            q.put(None)
+        return {"ok": True, "status": "cancelled"}
+
+    if q is not None:
+        q.put("Cancellation requested...")
+    return {"ok": True, "status": "cancelling"}
+
 @app.route("/pending_jobs")
 def pending_jobs():
     # Only unfinished jobs belong in the queue endpoint.
     arr = []
     for jid, meta in job_status.items():
-        if meta.get("status") == "done":
+        if meta.get("status") in ("done", "cancelled"):
             continue
         arr.append({
             "id": jid,
-            "status": meta.get("status", "queued"),
+            "status": "cancelling" if is_job_cancelled(jid) else meta.get("status", "queued"),
             "urls": meta.get("urls", []),
             "kind": meta.get("kind", "download"),
             "title": meta.get("title") or "",

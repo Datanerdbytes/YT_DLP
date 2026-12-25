@@ -551,6 +551,120 @@ class IndexHtmlStructureTests(unittest.TestCase):
         self.assertNotIn("fonts.googleapis.com", self.html)
         self.assertNotIn("unpkg.com/lucide", self.html)
         self.assertNotIn("alert(", self.html)
+        # Cancel download button wiring exists.
+        self.assertIn("data-cancel-job", self.html)
+        self.assertIn("/cancel_job/", self.html)
+
+
+class CancelDownloadTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.base_dir = Path(self.temp_dir.name) / "downloads"
+        self.history_file = Path(self.temp_dir.name) / "history.json"
+        history_patcher = mock.patch.object(downloader, "HISTORY_FILE", str(self.history_file))
+        history_patcher.start()
+        self.addCleanup(history_patcher.stop)
+        for target in (downloader.jobs, downloader.job_status):
+            patcher = mock.patch.dict(target, {}, clear=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_cancel_queued_job_marks_cancelled_and_hides_from_pending(self):
+        client = downloader.app.test_client()
+        job_id = "queued-job"
+        downloader.jobs[job_id] = queue.Queue()
+        downloader.job_status[job_id] = {
+            "status": "queued",
+            "urls": ["https://www.youtube.com/watch?v=abc"],
+            "options": {"base_dir": str(self.base_dir)},
+            "retries_left": 2,
+            "cancel_event": downloader.threading.Event(),
+            "cancelled": False,
+        }
+
+        resp = client.post(f"/cancel_job/{job_id}")
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.get_json()
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["status"], "cancelled")
+        self.assertTrue(downloader.is_job_cancelled(job_id))
+        self.assertEqual(client.get("/pending_jobs").get_json()["jobs"], [])
+
+        msgs = []
+        while True:
+            msg = downloader.jobs[job_id].get_nowait()
+            if msg is None:
+                break
+            msgs.append(msg)
+        self.assertEqual(msgs, ["=== JOB CANCELLED ==="])
+        history = json.loads(self.history_file.read_text(encoding="utf-8"))
+        self.assertTrue(history[0]["results"][0]["cancelled"])
+
+    def test_cancel_during_download_aborts_without_retry_and_cleans_part_files(self):
+        platform_folder = self.base_dir / "YouTube"
+        platform_folder.mkdir(parents=True)
+        part_file = platform_folder / "video123.webm.part"
+        ytdl_file = platform_folder / "video123.webm.ytdl"
+
+        class CancellingYoutubeDL:
+            download_calls = 0
+
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def extract_info(self, url, download=False):
+                return {"id": "video123", "title": "Long video", "ext": "webm"}
+
+            def download(self, urls):
+                type(self).download_calls += 1
+                part_file.write_bytes(b"partial data")
+                ytdl_file.write_bytes(b"{}")
+                downloader.job_status["run-job"]["cancel_event"].set()
+                downloader.job_status["run-job"]["cancelled"] = True
+                for hook in self.options["progress_hooks"]:
+                    hook({"status": "downloading", "downloaded_bytes": 10, "total_bytes": 100})
+
+        downloader.jobs["run-job"] = queue.Queue()
+        downloader.job_status["run-job"] = {
+            "status": "running",
+            "urls": ["https://www.youtube.com/watch?v=video123"],
+            "options": {"base_dir": str(self.base_dir)},
+            "retries_left": 2,
+            "cancel_event": downloader.threading.Event(),
+            "cancelled": False,
+        }
+
+        with mock.patch.object(downloader.yt_dlp, "YoutubeDL", CancellingYoutubeDL):
+            downloader.download_task("run-job")
+
+        self.assertEqual(CancellingYoutubeDL.download_calls, 1)
+        self.assertEqual(downloader.job_status["run-job"]["status"], "cancelled")
+        self.assertFalse(part_file.exists())
+        self.assertFalse(ytdl_file.exists())
+        history = json.loads(self.history_file.read_text(encoding="utf-8"))
+        self.assertTrue(history[0]["results"][0]["cancelled"])
+        self.assertEqual(history[0]["results"][0]["title"], "Long video")
+
+    def test_cancel_error_cases(self):
+        client = downloader.app.test_client()
+        self.assertEqual(client.post("/cancel_job/missing").status_code, 404)
+
+        downloader.jobs["done-job"] = queue.Queue()
+        downloader.job_status["done-job"] = {"status": "done", "urls": [], "options": {}}
+        resp = client.post("/cancel_job/done-job")
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(resp.get_json()["already_finished"])
+
+        downloader.jobs["up-job"] = queue.Queue()
+        downloader.job_status["up-job"] = {"status": "running", "kind": "upload_conversion", "urls": []}
+        self.assertEqual(client.post("/cancel_job/up-job").status_code, 400)
 
 
 if __name__ == "__main__":
