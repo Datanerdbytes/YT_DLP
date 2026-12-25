@@ -3429,7 +3429,7 @@ def export_history():
 def cleanup_temp():
     base_dir = request.json.get("base_dir", DEFAULT_BASE_SAVE)
     removed = 0
-    for root, dirs, files in os.walk(base_dir):
+    for root, _dirs, files in os.walk(base_dir):
         for f in files:
             if f.endswith(".part"):
                 try:

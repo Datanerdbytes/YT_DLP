@@ -1,0 +1,9 @@
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+# Focused bug-catching rule set for this repo:
+#   E9: syntax / I/O errors
+#   F:  pyflakes (undefined names, unused imports, f-string mistakes)
+#   B:  flake8-bugbear (likely bugs and design issues)
+select = ["E9", "F", "B"]

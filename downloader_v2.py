@@ -159,9 +159,9 @@ def batch_download():
     print(f"\n🚀 Downloading {len(urls)} videos...\n")
 
     for u in urls:
-        print(f"\n--------------------------------------")
+        print("\n--------------------------------------")
         print(f"⬇️  Downloading: {u}")
-        print(f"--------------------------------------")
+        print("--------------------------------------")
         download_video(u, best=True)
 
 

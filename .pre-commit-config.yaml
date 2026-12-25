@@ -1,0 +1,32 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=500"]
+      - id: detect-private-key
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.11.4
+    hooks:
+      - id: ruff
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.10.0.1
+    hooks:
+      - id: shellcheck
+        files: \.sh$
+
+  - repo: local
+    hooks:
+      - id: check-inline-js
+        name: Check inline JS syntax
+        entry: bash -c 'if [ -x .venv/bin/python ]; then exec .venv/bin/python scripts/check_inline_js.py; fi; exec python3 scripts/check_inline_js.py'
+        language: system
+        files: ^(web_downloader\.py|scripts/check_inline_js\.py)$
+        pass_filenames: false
