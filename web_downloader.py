@@ -12,6 +12,7 @@ import threading
 import time
 import json
 import subprocess
+import webbrowser
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -21,6 +22,8 @@ import yt_dlp
 
 # ---------- CONFIG ----------
 DEFAULT_BASE_SAVE = os.path.join(Path.home(), "Downloads", "VideoDownloader")
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 5050
 HISTORY_FILE = os.path.join(Path.home(), ".web_downloader_history.json")
 MAX_FILENAME_TOTAL = 255
 ALLOWED_HOSTS_PLATFORMS = {
@@ -59,9 +62,8 @@ jobs = {}             # job_id -> queue.Queue of messages
 job_status = {}       # job_id -> {status, urls, options, retries_left}
 pending_queue = queue.Queue()  # holds job_ids to process
 history_lock = threading.Lock()
-
-# Ensure base dir exists
-os.makedirs(DEFAULT_BASE_SAVE, exist_ok=True)
+manager_lock = threading.Lock()
+mgr_thread = None
 
 # ----------------------------
 # Utilities
@@ -297,6 +299,29 @@ def run_upload_conversion(job_id, saved_files, temp_dir, output_folder):
             status["converted"] = converted
             status["failed"] = failed
             status["status"] = "done"
+        history_results = [
+            {
+                "title": os.path.basename(path),
+                "saved": path,
+                "platform": "Upload",
+            }
+            for path in converted
+        ] + [
+            {
+                "title": item["name"],
+                "error": item["error"],
+                "platform": "Upload",
+            }
+            for item in failed
+        ]
+        if history_results:
+            save_history({
+                "id": job_id,
+                "kind": "upload_conversion",
+                "timestamp": int(time.time()),
+                "options": (status or {}).get("options", {}),
+                "results": history_results,
+            })
         log(
             f"=== UPLOAD CONVERSION FINISHED: {len(converted)} converted, "
             f"{len(failed)} failed ==="
@@ -429,6 +454,8 @@ def download_task(job_id):
                     info = ydl.extract_info(url, download=False)
                     title = info.get("title") or info.get("id") or "video"
                     vid_id = str(info.get("id") or "")
+                    if not meta.get("title"):
+                        meta["title"] = title
                     q.put(f"Title: {title}")
                     q.put("Downloading...")
                     # perform download
@@ -535,8 +562,13 @@ def manager_worker():
         except Exception:
             time.sleep(0.5)
 
-mgr_thread = threading.Thread(target=manager_worker, daemon=True)
-mgr_thread.start()
+def ensure_manager_started():
+    """Start the background queue manager thread once on demand."""
+    global mgr_thread
+    with manager_lock:
+        if mgr_thread is None or not mgr_thread.is_alive():
+            mgr_thread = threading.Thread(target=manager_worker, daemon=True)
+            mgr_thread.start()
 
 # ----------------------------
 # Flask routes & SSE
@@ -548,80 +580,92 @@ mgr_thread.start()
 # <script> block -- leaving every button on the page dead.
 INDEX_HTML = r"""
 <!doctype html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Universal Web Video Downloader — C3</title>
+  <title>Video Downloader</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light dark" />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("vd-theme");
+        var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = saved === "dark" || saved === "light" ? saved : (prefersDark ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {}
+    })();
+  </script>
   <style>
     :root {
-      --color-primary: #2563EB;
-      --color-on-primary: #FFFFFF;
-      --color-secondary: #3B82F6;
-      --color-on-secondary: #FFFFFF;
-      --color-accent: #EA580C;
-      --color-on-accent: #FFFFFF;
-      --color-background: #F8FAFC;
-      --color-foreground: #1E293B;
-      --color-card: rgba(255, 255, 255, 0.8);
-      --color-card-foreground: #1E293B;
-      --color-field: #FFFFFF;
-      --color-muted: #E9EFF8;
-      --color-muted-foreground: #475569;
-      --color-border: #E2E8F0;
-      --color-destructive: #DC2626;
-      --color-on-destructive: #FFFFFF;
-      --color-ring: #2563EB;
+      --bg: #f4f4f5;
+      --surface: #ffffff;
+      --surface-subtle: #f4f4f6;
+      --border: #d4d4d8;
+      --border-subtle: #e4e4e7;
+      --ink: #18181b;
+      --ink-muted: #52525b;
+      --accent: #1d4ed8;
+      --accent-hover: #1e40af;
+      --accent-text: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --on-accent: #ffffff;
+      --success: #15803d;
+      --success-text: #15803d;
+      --success-soft: #f0fdf4;
+      --warning: #b45309;
+      --warning-text: #b45309;
+      --warning-soft: #fffbeb;
+      --danger: #b91c1c;
+      --danger-text: #b91c1c;
+      --danger-soft: #fef2f2;
 
-      --radius-sm: 8px;
-      --radius-md: 12px;
-      --radius-lg: 16px;
-      --shadow-sm: 0 1px 2px 0 rgb(15 23 42 / 0.05);
-      --shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
-      --shadow-lg: 0 16px 40px rgba(15, 23, 42, 0.12);
-      --transition: 180ms ease;
-      --space-1: 4px;
-      --space-2: 8px;
-      --space-3: 12px;
-      --space-4: 16px;
-      --space-6: 24px;
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --radius-lg: 10px;
+      --shadow-sm: 0 1px 2px rgba(24, 24, 27, 0.06);
+      --shadow-md: 0 4px 12px rgba(24, 24, 27, 0.08);
+      --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --t-fast: 140ms ease;
     }
 
     [data-theme="dark"] {
-      --color-primary: #3B82F6;
-      --color-secondary: #60A5FA;
-      --color-accent: #F97316;
-      --color-background: #0B1220;
-      --color-foreground: #E2E8F0;
-      --color-card: rgba(15, 23, 42, 0.8);
-      --color-card-foreground: #E2E8F0;
-      --color-field: #0F172A;
-      --color-muted: #1E293B;
-      --color-muted-foreground: #94A3B8;
-      --color-border: rgba(148, 163, 184, 0.28);
-      --color-ring: #60A5FA;
-      --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.35);
-      --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.45);
+      --bg: #121214;
+      --surface: #1a1a1e;
+      --surface-subtle: #232328;
+      --border: #32323a;
+      --border-subtle: #27272e;
+      --ink: #f4f4f5;
+      --ink-muted: #a1a1aa;
+      --accent: #2563eb;
+      --accent-hover: #3b82f6;
+      --accent-text: #60a5fa;
+      --accent-soft: #172554;
+      --on-accent: #ffffff;
+      --success: #16a34a;
+      --success-text: #4ade80;
+      --success-soft: #052e16;
+      --warning: #d97706;
+      --warning-text: #fbbf24;
+      --warning-soft: #451a03;
+      --danger: #dc2626;
+      --danger-text: #f87171;
+      --danger-soft: #450a0a;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+      --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
     }
 
     *, *::before, *::after { box-sizing: border-box; }
-
     [hidden] { display: none !important; }
 
     body {
       margin: 0;
-      padding-bottom: 64px;
-      background:
-        radial-gradient(1100px 520px at 8% -10%, rgba(37, 99, 235, 0.14), transparent 60%),
-        radial-gradient(900px 480px at 92% -18%, rgba(234, 88, 12, 0.12), transparent 60%),
-        var(--color-background);
-      background-attachment: fixed;
-      color: var(--color-foreground);
-      font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+      padding-bottom: 58px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
       line-height: 1.5;
       -webkit-font-smoothing: antialiased;
     }
@@ -630,1139 +674,2417 @@ INDEX_HTML = r"""
       *, *::before, *::after { animation: none !important; transition: none !important; }
     }
 
-    .skip-link {
-      position: absolute; left: 12px; top: -48px; z-index: 100;
-      background: var(--color-primary); color: var(--color-on-primary);
-      padding: 8px 14px; border-radius: var(--radius-sm); text-decoration: none;
-      transition: top var(--transition);
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
     }
-    .skip-link:focus { top: 12px; }
+
+    .skip-link {
+      position: absolute;
+      left: 12px;
+      top: -48px;
+      z-index: 120;
+      background: var(--accent);
+      color: var(--on-accent);
+      padding: 8px 14px;
+      border-radius: var(--radius-sm);
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .skip-link:focus { top: 10px; }
+
+    :focus-visible {
+      outline: 2px solid var(--accent-text);
+      outline-offset: 2px;
+    }
+
+    .icon {
+      width: 16px;
+      height: 16px;
+      flex: none;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.9;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }
+    .icon-sm { width: 14px; height: 14px; }
+    .icon-lg { width: 20px; height: 20px; }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
 
     /* ---------- Navbar ---------- */
     .navbar {
-      position: sticky; top: 0; z-index: 60;
-      background: var(--color-background);
-      background: color-mix(in srgb, var(--color-background) 78%, transparent);
-      -webkit-backdrop-filter: blur(14px);
-      backdrop-filter: blur(14px);
-      border-bottom: 1px solid var(--color-border);
+      position: sticky;
+      top: 0;
+      z-index: 60;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
     }
     .navbar-inner {
-      max-width: 1440px; margin: 0 auto;
-      display: flex; align-items: center; gap: var(--space-4);
-      padding: 10px 20px;
+      max-width: 1180px;
+      margin: 0 auto;
+      min-height: 52px;
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      padding: 0 20px;
     }
-    .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    .brand h1 {
-      font-size: 1.05rem; font-weight: 700; letter-spacing: -0.02em;
-      margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
     }
     .brand-mark {
-      flex: none; width: 34px; height: 34px; border-radius: 10px;
-      display: grid; place-items: center; color: #fff;
-      background: linear-gradient(135deg, var(--color-primary), var(--color-accent));
-      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.35);
+      flex: none;
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      display: grid;
+      place-items: center;
+      background: var(--accent);
+      color: var(--on-accent);
     }
-    .brand-mark .lucide { width: 18px; height: 18px; }
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+    }
 
     .tabs {
-      flex: 1; display: flex; justify-content: center;
+      flex: 1;
+      display: flex;
+      align-items: stretch;
+      gap: 4px;
+      align-self: stretch;
     }
-    .tabs-inner {
-      display: inline-flex; gap: 2px; padding: 3px;
-      background: var(--color-muted);
-      border: 1px solid var(--color-border);
+    .tab {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 12px;
+      min-height: 52px;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      font-family: inherit;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: color var(--t-fast);
+    }
+    .tab::after {
+      content: "";
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      bottom: 0;
+      height: 2px;
+      background: transparent;
+      transition: background var(--t-fast);
+    }
+    .tab:hover { color: var(--ink); }
+    .tab[aria-selected="true"] {
+      color: var(--ink);
+      font-weight: 600;
+    }
+    .tab[aria-selected="true"]::after {
+      background: var(--accent);
+    }
+    .tab-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 20px;
+      height: 18px;
+      padding: 0 6px;
       border-radius: 999px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border-subtle);
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
     }
-    button.tab {
-      display: inline-flex; align-items: center; gap: 8px;
-      min-height: 38px; padding: 6px 20px;
-      border: none; border-radius: 999px;
-      background: transparent; color: var(--color-muted-foreground);
-      font-weight: 600; font-size: 0.9rem; cursor: pointer;
-      box-shadow: none;
-      transition: background var(--transition), color var(--transition), box-shadow var(--transition);
+    .tab[aria-selected="true"] .tab-badge {
+      background: var(--accent-soft);
+      border-color: transparent;
+      color: var(--accent-text);
     }
-    button.tab:hover:not(:disabled) { opacity: 1; color: var(--color-foreground); transform: none; }
-    button.tab[aria-selected="true"] {
-      background: var(--color-primary); color: var(--color-on-primary);
-      box-shadow: 0 2px 10px rgba(37, 99, 235, 0.4);
-    }
-    button.tab[aria-selected="true"]:hover:not(:disabled) { color: var(--color-on-primary); }
-    button.tab .lucide { width: 16px; height: 16px; }
 
-    .navbar-actions { display: flex; align-items: center; gap: var(--space-2); }
+    .navbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
     .icon-btn {
-      width: 42px; height: 42px; min-height: 42px; padding: 0;
-      display: inline-grid; place-items: center;
-      border-radius: 50%;
-      background: var(--color-muted); color: var(--color-foreground);
-      border: 1px solid var(--color-border);
+      width: 34px;
+      height: 34px;
+      padding: 0;
+      display: inline-grid;
+      place-items: center;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+      transition: background var(--t-fast), border-color var(--t-fast);
     }
-    .icon-btn .lucide { width: 19px; height: 19px; }
+    .icon-btn:hover { background: var(--surface-subtle); }
 
-    /* ---------- Page + shared output-folder bar ---------- */
-    .page { max-width: 1440px; margin: 0 auto; padding: var(--space-4) 20px; }
+    /* ---------- Page shell & shared save bar ---------- */
+    .shell {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 16px 20px 28px;
+    }
 
     .shared-bar {
-      display: flex; align-items: center; gap: var(--space-3);
-      padding: 10px 14px; margin-bottom: var(--space-4);
-      background: var(--color-card);
-      -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
-      border: 1px solid var(--color-border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 9px 12px;
+      margin-bottom: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: var(--radius-lg);
       box-shadow: var(--shadow-sm);
     }
-    .shared-bar-icon { color: var(--color-primary); display: inline-flex; }
-    .shared-bar-icon .lucide { width: 19px; height: 19px; }
-    .shared-bar label { font-weight: 600; font-size: 0.9rem; white-space: nowrap; }
-    .shared-bar input[type=text] { flex: 1; min-width: 0; }
-    .shared-bar-hint { white-space: nowrap; }
+    .shared-bar label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+      white-space: nowrap;
+    }
+    .shared-bar input[type="text"] {
+      flex: 1;
+      min-width: 0;
+      height: 34px;
+      padding: 0 10px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+    .runtime-pills {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex: none;
+    }
+    .runtime-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      border: 1px solid var(--border-subtle);
+      background: var(--surface-subtle);
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+    .runtime-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--ink-muted);
+    }
+    .runtime-pill.ok {
+      color: var(--success-text);
+      background: var(--success-soft);
+      border-color: color-mix(in srgb, var(--success) 25%, transparent);
+    }
+    .runtime-pill.ok .runtime-dot { background: var(--success); }
+    .runtime-pill.missing {
+      color: var(--warning-text);
+      background: var(--warning-soft);
+      border-color: color-mix(in srgb, var(--warning) 30%, transparent);
+    }
+    .runtime-pill.missing .runtime-dot { background: var(--warning); }
 
-    /* ---------- Three-column layout ---------- */
-    .wrap {
+    /* ---------- Workbench layout ---------- */
+    .workbench {
       display: grid;
-      grid-template-columns: 2fr 1fr 1.1fr;
-      gap: var(--space-4);
+      grid-template-columns: minmax(0, 1.35fr) minmax(300px, 1fr);
+      gap: 16px;
       align-items: start;
     }
-    .col-form { grid-column: 1; }
-    .col-activity { grid-column: 2; }
-    .col-side { grid-column: 3; }
-
-    @media (max-width: 1279px) {
-      .wrap { grid-template-columns: 1fr 1fr; }
-      .col-form { grid-column: 1 / -1; }
-      .col-activity { grid-column: 1; }
-      .col-side { grid-column: 2; }
-    }
-    @media (max-width: 767px) {
-      .wrap { grid-template-columns: 1fr; }
-      .col-form, .col-activity, .col-side { grid-column: 1; }
+    .workbench.single {
+      grid-template-columns: minmax(0, 1fr);
     }
 
-    @keyframes panel-in {
-      from { opacity: 0; transform: translateY(6px); }
+    @keyframes panel-reveal {
+      from { opacity: 0.65; transform: translateY(3px); }
       to { opacity: 1; transform: translateY(0); }
     }
-    .panel-in { animation: panel-in 220ms ease-out; }
+    .panel-reveal { animation: panel-reveal 120ms ease-out; }
 
-    /* ---------- Cards & type ---------- */
-    .card {
-      background: var(--color-card);
-      color: var(--color-card-foreground);
-      -webkit-backdrop-filter: blur(12px);
-      backdrop-filter: blur(12px);
-      padding: 20px;
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
       border-radius: var(--radius-lg);
-      border: 1px solid var(--color-border);
-      box-shadow: var(--shadow-md);
+      box-shadow: var(--shadow-sm);
+      padding: 20px;
     }
-    .flexcol { display: flex; flex-direction: column; gap: var(--space-3); }
-    .side-section { border-top: 1px solid var(--color-border); padding-top: var(--space-4); }
-
-    h2 { font-size: 1.05rem; font-weight: 650; letter-spacing: -0.015em; margin: 0 0 2px; }
-    h3 { font-size: 0.95rem; font-weight: 650; margin: 0 0 var(--space-2); }
-
-    .small { font-size: 0.8125rem; color: var(--color-muted-foreground); }
-    .helper-text { font-size: 0.75rem; color: var(--color-muted-foreground); margin: var(--space-1) 0 0; }
-    .error-inline { color: var(--color-destructive); font-size: 0.8125rem; display: none; }
-
-    .field-label { display: block; font-size: 0.875rem; font-weight: 600; margin-bottom: var(--space-1); }
-
-    /* ---------- Forms ---------- */
-    .dropzone {
-      border: 2px dashed var(--color-border);
-      padding: var(--space-4);
-      border-radius: var(--radius-md);
-      text-align: center;
-      color: var(--color-muted-foreground);
-      cursor: pointer;
-      display: flex; flex-direction: column; align-items: center; gap: var(--space-2);
-      transition: border-color var(--transition), background var(--transition), color var(--transition);
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
     }
-    .dropzone .lucide { width: 22px; height: 22px; }
-    .dropzone:hover { border-color: var(--color-primary); color: var(--color-foreground); }
-    .dropzone.drag-over { border-color: var(--color-primary); background: var(--color-muted); color: var(--color-foreground); }
+    .panel-head h2,
+    .panel-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+    }
+    .panel-sub {
+      margin: 2px 0 0;
+      font-size: 13px;
+      color: var(--ink-muted);
+      max-width: 66ch;
+    }
+    .stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .spacer { flex: 1; }
 
-    textarea {
+    /* ---------- Form controls ---------- */
+    .field-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .field-label {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .field-hint {
+      margin: 5px 0 0;
+      font-size: 12px;
+      color: var(--ink-muted);
+      max-width: 68ch;
+    }
+
+    textarea,
+    input[type="text"],
+    select {
       width: 100%;
-      height: 124px;
-      padding: var(--space-3);
+      border: 1px solid var(--border);
       border-radius: var(--radius-md);
-      border: 1px solid var(--color-border);
-      background: var(--color-field);
-      color: var(--color-card-foreground);
+      background: var(--surface);
+      color: var(--ink);
       font-family: inherit;
-      font-size: 0.9375rem;
+      font-size: 13.5px;
+      transition: border-color var(--t-fast), background var(--t-fast);
+    }
+    textarea {
+      min-height: 128px;
+      padding: 11px 12px;
       resize: vertical;
-      transition: border-color var(--transition), box-shadow var(--transition);
+      line-height: 1.45;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
     }
-    textarea:focus, input[type=text]:focus, select:focus {
-      outline: none; border-color: var(--color-ring);
-      box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ring) 25%, transparent);
+    textarea.drag-over {
+      border-style: dashed;
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    input[type="text"] {
+      height: 38px;
+      padding: 0 11px;
+    }
+    input[type="text"]:disabled,
+    textarea:disabled {
+      opacity: 0.55;
+      background: var(--surface-subtle);
+      cursor: not-allowed;
     }
 
-    input[type=text], select {
-      padding: 10px var(--space-3);
+    /* ---------- Quality radio group ---------- */
+    fieldset.quality-group {
+      margin: 0;
+      padding: 0;
+      border: 0;
+    }
+    fieldset.quality-group legend {
+      padding: 0;
+      margin-bottom: 6px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .segmented {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+      padding: 3px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+    }
+    .segmented-option {
+      position: relative;
+      margin: 0;
+    }
+    .segmented-option input {
+      position: absolute;
+      inset: 0;
+      opacity: 0;
+      margin: 0;
+      cursor: pointer;
+    }
+    .segmented-option span {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 34px;
+      padding: 0 10px;
+      border: 1px solid transparent;
       border-radius: var(--radius-sm);
-      border: 1px solid var(--color-border);
-      background: var(--color-field);
-      color: var(--color-card-foreground);
-      font-size: 0.9375rem;
-      font-family: inherit;
-      min-height: 44px;
-      transition: border-color var(--transition), box-shadow var(--transition);
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      text-align: center;
+      transition: background var(--t-fast), color var(--t-fast), box-shadow var(--t-fast);
+    }
+    .segmented-option input:checked + span {
+      background: var(--surface);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: var(--shadow-sm);
+      border: 1px solid var(--border);
+    }
+    .segmented-option input:focus-visible + span {
+      outline: 2px solid var(--accent-text);
+      outline-offset: 1px;
     }
 
-    .options-grid {
-      display: grid; grid-template-columns: 1fr 1fr;
-      gap: 10px var(--space-4);
+    .format-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
     }
-    @media (max-width: 480px) { .options-grid { grid-template-columns: 1fr; } }
+    .format-row input[type="text"] {
+      flex: 1;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+    }
 
-    label.toggle {
-      display: inline-flex; align-items: center; gap: 10px;
-      font-size: 0.9rem; font-weight: 500; cursor: pointer;
+    .check-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 22px;
+      padding-top: 2px;
     }
-    label.toggle input[type=checkbox] {
-      appearance: none; -webkit-appearance: none;
-      flex: none; width: 42px; height: 24px; margin: 0;
-      border-radius: 999px; position: relative; cursor: pointer;
-      background: var(--color-muted);
-      border: 1px solid var(--color-border);
-      transition: background var(--transition), border-color var(--transition), box-shadow var(--transition);
+    label.check {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink);
+      cursor: pointer;
     }
-    label.toggle input[type=checkbox]::after {
-      content: ""; position: absolute; top: 2px; left: 2px;
-      width: 18px; height: 18px; border-radius: 50%;
-      background: #fff; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.3);
-      transition: transform var(--transition);
+    label.check input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
     }
-    label.toggle input[type=checkbox]:checked { background: var(--color-primary); border-color: var(--color-primary); }
-    label.toggle input[type=checkbox]:checked::after { transform: translateX(18px); }
-    label.toggle input[type=checkbox]:focus-visible {
-      outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ring) 35%, transparent);
+    label.check.disabled {
+      color: var(--ink-muted);
+      cursor: not-allowed;
     }
+    label.check.disabled input { cursor: not-allowed; }
 
     /* ---------- Buttons ---------- */
-    button {
-      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
-      padding: 10px 18px;
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 38px;
+      padding: 0 14px;
       border-radius: var(--radius-sm);
       border: 1px solid transparent;
-      background: var(--color-primary);
-      color: var(--color-on-primary);
-      font-weight: 600;
-      font-size: 0.9375rem;
-      cursor: pointer;
-      transition: background var(--transition), box-shadow var(--transition), transform var(--transition), opacity var(--transition);
-      min-height: 44px;
+      background: var(--accent);
+      color: var(--on-accent);
       font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background var(--t-fast), border-color var(--t-fast), opacity var(--t-fast);
     }
-    button .lucide { width: 17px; height: 17px; flex: none; }
-    button:focus-visible { outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-ring) 40%, transparent); }
-    button:hover:not(:disabled) {
-      transform: translateY(-1px);
-      box-shadow: 0 6px 16px rgba(37, 99, 235, 0.35);
-    }
-    button:active:not(:disabled) { transform: translateY(0) scale(0.98); box-shadow: none; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn:hover:not(:disabled) { background: var(--accent-hover); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
-    button.secondary {
-      background: var(--color-muted); color: var(--color-foreground);
-      border-color: var(--color-border);
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border);
     }
-    button.secondary:hover:not(:disabled) { box-shadow: var(--shadow-sm); }
+    .btn-secondary:hover:not(:disabled) { background: var(--surface-subtle); }
 
-    .accent { background: var(--color-accent); color: var(--color-on-accent); }
-    .accent:hover:not(:disabled) { box-shadow: 0 6px 16px rgba(234, 88, 12, 0.35); }
-
-    .controls { display: flex; gap: var(--space-2); flex-wrap: wrap; }
-    .controls button { flex: 1; }
-    .row { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
-
-    /* ---------- Platform chips ---------- */
-    .platform-chips { display: flex; flex-wrap: wrap; gap: var(--space-2); }
-    .platform-chip {
-      display: inline-flex; align-items: center; gap: var(--space-2);
-      padding: 2px 10px; background: var(--color-muted); color: var(--color-muted-foreground);
-      border-radius: 999px; font-size: 0.75rem; font-weight: 600;
+    .btn-ghost {
+      background: transparent;
+      color: var(--ink-muted);
+      border-color: transparent;
+      padding: 0 8px;
+      min-height: 30px;
+      font-size: 12.5px;
+      font-weight: 500;
     }
-    .platform-chip.youtube { background: #e6f0ff; color: #1a3a8c; }
-    .platform-chip.x { background: #fff3e0; color: #8a4a00; }
-    .platform-chip.facebook { background: #e8f0fe; color: #1a4a9c; }
-    .platform-chip.instagram { background: #fde9e0; color: #8a3a00; }
-    .platform-chip.reddit { background: #ffe9e9; color: #8a1a1a; }
-    .platform-chip.tiktok { background: #f0e6ff; color: #4a1a8c; }
-    .platform-chip.other { background: var(--color-muted); color: var(--color-muted-foreground); }
-    [data-theme="dark"] .platform-chip { background: var(--color-muted); }
-    [data-theme="dark"] .platform-chip.youtube { color: #93c5fd; }
-    [data-theme="dark"] .platform-chip.x { color: #fdba74; }
-    [data-theme="dark"] .platform-chip.facebook { color: #93c5fd; }
-    [data-theme="dark"] .platform-chip.instagram { color: #fda4af; }
-    [data-theme="dark"] .platform-chip.reddit { color: #fca5a5; }
-    [data-theme="dark"] .platform-chip.tiktok { color: #c4b5fd; }
+    .btn-ghost:hover:not(:disabled) {
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
 
-    /* ---------- Console drawer (shared live log) ---------- */
-    .console-drawer {
-      position: fixed; left: 0; right: 0; bottom: 0; z-index: 55;
-      height: min(340px, 48vh);
-      display: flex; flex-direction: column;
-      background: var(--color-background);
-      background: color-mix(in srgb, var(--color-card) 94%, transparent);
-      -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
-      border-top: 1px solid var(--color-border);
-      box-shadow: 0 -10px 30px rgba(2, 6, 23, 0.14);
-      transform: translateY(calc(100% - 47px));
-      transition: transform 240ms ease;
+    .btn-sm {
+      min-height: 30px;
+      padding: 0 10px;
+      font-size: 12.5px;
     }
-    .console-drawer.open { transform: translateY(0); }
-    .console-head {
-      flex: none; height: 47px;
-      display: flex; align-items: center; gap: var(--space-2);
-      padding: 4px 12px;
-    }
-    #console-toggle {
-      flex: 1; justify-content: flex-start;
-      min-height: 40px; padding: 6px 10px;
-      background: transparent; color: var(--color-foreground);
-      font-size: 0.9rem;
-    }
-    #console-toggle:hover:not(:disabled) { transform: none; box-shadow: none; background: var(--color-muted); }
-    .console-chevron { margin-left: auto; display: inline-flex; transition: transform var(--transition); }
-    .console-drawer.open .console-chevron { transform: rotate(180deg); }
-    .console-clear { min-height: 36px; padding: 4px 12px; font-size: 0.8125rem; }
 
-    #log {
-      flex: 1; min-height: 0;
-      margin: 0 12px 12px;
-      background: var(--color-muted);
-      color: var(--color-card-foreground);
-      overflow: auto;
-      padding: var(--space-3);
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.8125rem;
-      white-space: pre-wrap;
+    .actions-bar {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      padding-top: 6px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    /* ---------- Inline alerts & chips ---------- */
+    .inline-alert {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 9px 11px;
       border-radius: var(--radius-sm);
-      border: 1px solid var(--color-border);
-      scrollbar-width: thin;
+      font-size: 13px;
+      border: 1px solid transparent;
+    }
+    .inline-alert.error {
+      background: var(--danger-soft);
+      color: var(--danger-text);
+      border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+    }
+    .inline-alert.warning {
+      background: var(--warning-soft);
+      color: var(--warning-text);
+      border-color: color-mix(in srgb, var(--warning) 30%, transparent);
     }
 
-    /* ---------- Jobs ---------- */
-    #active-jobs { display: flex; flex-direction: column; gap: var(--space-3); }
+    .platform-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .platform-chip {
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border-subtle);
+      color: var(--ink-muted);
+    }
+    .platform-chip.youtube { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
+    .platform-chip.x { color: #18181b; background: #f4f4f5; border-color: #d4d4d8; }
+    .platform-chip.facebook { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
+    .platform-chip.instagram { color: #be185d; background: #fdf2f8; border-color: #fbcfe8; }
+    .platform-chip.reddit { color: #c2410c; background: #fff7ed; border-color: #fed7aa; }
+    .platform-chip.tiktok { color: #0f766e; background: #f0fdfa; border-color: #99f6e4; }
+    .platform-chip.upload { color: #4338ca; background: #eef2ff; border-color: #c7d2fe; }
+    [data-theme="dark"] .platform-chip.youtube { color: #fca5a5; background: #3b1111; border-color: #7f1d1d; }
+    [data-theme="dark"] .platform-chip.x { color: #e4e4e7; background: #27272a; border-color: #3f3f46; }
+    [data-theme="dark"] .platform-chip.facebook { color: #93c5fd; background: #172554; border-color: #1e3a8a; }
+    [data-theme="dark"] .platform-chip.instagram { color: #f9a8d4; background: #4a0d2e; border-color: #831843; }
+    [data-theme="dark"] .platform-chip.reddit { color: #fdba74; background: #431407; border-color: #7c2d12; }
+    [data-theme="dark"] .platform-chip.tiktok { color: #5eead4; background: #042f2e; border-color: #115e59; }
+    [data-theme="dark"] .platform-chip.upload { color: #a5b4fc; background: #1e1b4b; border-color: #312e81; }
+
+    /* ---------- Inline format picker ---------- */
+    .format-picker {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--surface-subtle);
+      overflow: hidden;
+    }
+    .format-picker-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      background: var(--surface);
+    }
+    .format-picker-head input[type="text"] {
+      flex: 1;
+      height: 30px;
+      font-size: 12.5px;
+    }
+    .format-table-wrap {
+      max-height: 240px;
+      overflow: auto;
+    }
+    table.format-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    table.format-table th {
+      position: sticky;
+      top: 0;
+      text-align: left;
+      font-weight: 600;
+      font-size: 12px;
+      color: var(--ink-muted);
+      background: var(--surface);
+      padding: 7px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+    }
+    table.format-table td {
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border-subtle);
+      vertical-align: middle;
+    }
+    table.format-table tbody tr {
+      cursor: pointer;
+      transition: background var(--t-fast);
+    }
+    table.format-table tbody tr:hover {
+      background: var(--accent-soft);
+    }
+    table.format-table tbody tr:last-child td { border-bottom: 0; }
+    table.format-table tr.selected {
+      background: var(--accent-soft);
+    }
+    .format-num { text-align: right; white-space: nowrap; }
+
+    /* ---------- Upload dropzone & file list ---------- */
+    .upload-dropzone {
+      border: 1.5px dashed var(--border);
+      border-radius: var(--radius-md);
+      background: var(--surface-subtle);
+      padding: 28px 16px;
+      text-align: center;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      color: var(--ink-muted);
+      transition: border-color var(--t-fast), background var(--t-fast), color var(--t-fast);
+    }
+    .upload-dropzone strong { color: var(--ink); font-size: 14px; font-weight: 600; }
+    .upload-dropzone span { font-size: 12.5px; }
+    .upload-dropzone:hover,
+    .upload-dropzone.drag-over {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+
+    .file-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .file-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 10px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+    }
+    .file-row-meta {
+      flex: 1;
+      min-width: 0;
+    }
+    .file-row-name {
+      font-size: 13px;
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .file-row-size {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    /* ---------- Queue & job cards ---------- */
+    .queue-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
     .job-card {
-      border: 1px solid var(--color-border);
+      border: 1px solid var(--border);
       border-radius: var(--radius-md);
-      padding: var(--space-3);
-      background: var(--color-field);
-      box-shadow: var(--shadow-sm);
-      transition: transform var(--transition), box-shadow var(--transition);
+      background: var(--surface);
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }
-    .job-card:hover { transform: translateY(-2px); box-shadow: var(--shadow-md); }
-    .job-card-header { display: flex; justify-content: space-between; align-items: start; gap: var(--space-2); margin-bottom: var(--space-2); }
-    .job-id { font-family: ui-monospace, monospace; font-size: 0.75rem; color: var(--color-muted-foreground); }
-    .job-urls { font-size: 0.8125rem; color: var(--color-card-foreground); word-break: break-all; margin-bottom: var(--space-2); }
-    .job-progress { width: 100%; height: 6px; background: var(--color-muted); border-radius: 3px; overflow: hidden; margin-bottom: var(--space-2); }
-    .job-progress-bar { height: 100%; background: var(--color-primary); width: 0%; transition: width 200ms ease; border-radius: 3px; }
-    .job-status { display: inline-flex; align-items: center; gap: var(--space-1); padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600; white-space: nowrap; }
-    .job-status.running { background: #e6f0ff; color: #1a3a8c; }
-    .job-status.done { background: #e6f7ee; color: #1a5c3a; }
-    .job-status.error { background: #fdeeee; color: #8a1a1a; }
-    [data-theme="dark"] .job-status.running { background: #172554; color: #93c5fd; }
-    [data-theme="dark"] .job-status.done { background: #052e16; color: #86efac; }
-    [data-theme="dark"] .job-status.error { background: #450a0a; color: #fca5a5; }
-    .job-actions { display: flex; gap: var(--space-2); margin-top: var(--space-2); flex-wrap: wrap; }
-    .job-actions button { padding: 6px 12px; font-size: 0.75rem; min-height: 36px; }
-    .job-saved { font-size: 0.8125rem; color: var(--color-accent); word-break: break-all; margin-top: var(--space-2); }
-    .job-saved a { color: var(--color-accent); text-decoration: underline; cursor: pointer; }
+    .job-card-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .job-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      word-break: break-word;
+      line-height: 1.35;
+    }
+    .job-meta {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 3px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex: none;
+    }
+    .status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .status-pill.queued { background: var(--surface-subtle); color: var(--ink-muted); border: 1px solid var(--border-subtle); }
+    .status-pill.running { background: var(--accent-soft); color: var(--accent-text); }
+    .status-pill.done { background: var(--success-soft); color: var(--success-text); }
+    .status-pill.warning { background: var(--warning-soft); color: var(--warning-text); }
+    .status-pill.error { background: var(--danger-soft); color: var(--danger-text); }
 
+    .progress-track {
+      width: 100%;
+      height: 6px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border-subtle);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      transition: width 160ms linear;
+    }
+    .progress-fill.done { background: var(--success); }
+    .progress-fill.error { background: var(--danger); }
+
+    .job-metrics {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+    .job-saved-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .path-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: var(--success-text);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      text-align: left;
+      cursor: pointer;
+      overflow-wrap: anywhere;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+    .path-link:hover { opacity: 0.85; }
+    .job-error-text {
+      font-size: 12px;
+      color: var(--danger-text);
+      word-break: break-word;
+    }
+    .job-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 4px;
+      border-top: 1px solid var(--border-subtle);
+    }
+
+    /* ---------- Empty states ---------- */
     .empty-state {
-      text-align: center; padding: var(--space-6) var(--space-4);
-      color: var(--color-muted-foreground);
-      border: 1px dashed var(--color-border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-align: center;
+      padding: 28px 16px;
+      border: 1px dashed var(--border);
       border-radius: var(--radius-md);
-      background: color-mix(in srgb, var(--color-muted) 55%, transparent);
-      font-size: 0.875rem;
+      background: var(--surface-subtle);
+      color: var(--ink-muted);
+      font-size: 13px;
     }
-    .empty-state:only-child { margin: 0; }
-
-    #jobs { display: flex; flex-direction: column; gap: var(--space-2); }
-    .job-item {
-      padding: var(--space-3); border: 1px solid var(--color-border);
-      border-radius: var(--radius-md); background: var(--color-field);
-      display: flex; justify-content: space-between; align-items: center; gap: var(--space-2);
-    }
-    .job-item-info { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
-    .job-item strong { font-size: 0.875rem; }
-    .job-item .small { font-size: 0.75rem; }
-    .job-item button { padding: 6px 12px; font-size: 0.75rem; min-height: 36px; flex: none; }
+    .empty-state strong { color: var(--ink); font-weight: 600; font-size: 13.5px; }
 
     /* ---------- History ---------- */
-    #history { display: flex; flex-direction: column; gap: var(--space-2); }
+    .history-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .history-row {
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 12px 14px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .history-row-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .history-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      word-break: break-word;
+    }
+    .history-time {
+      font-size: 12px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+      flex: none;
+    }
+    .history-items {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .history-warning {
+      font-size: 12px;
+      color: var(--warning-text);
+    }
+    .history-error {
+      font-size: 12px;
+      color: var(--danger-text);
+    }
     .history-pagination {
-      display: flex; align-items: center; justify-content: space-between;
-      gap: var(--space-2); margin-top: var(--space-3);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-subtle);
+      font-size: 12.5px;
+      color: var(--ink-muted);
     }
-    .history-pagination button { padding: 6px 12px; font-size: 0.8125rem; min-height: 36px; flex-shrink: 0; }
-    .history-entry {
-      padding: var(--space-3); border: 1px solid var(--color-border);
-      border-radius: var(--radius-md); background: var(--color-field);
-    }
-    .history-entry-header { display: flex; justify-content: space-between; align-items: start; gap: var(--space-2); margin-bottom: var(--space-2); }
-    .history-entry strong { font-size: 0.875rem; word-break: break-all; }
-    .history-entry .small { font-size: 0.75rem; }
-    .history-results { margin-top: var(--space-2); font-size: 0.8125rem; }
-    .history-warning { color: var(--color-destructive); margin-top: var(--space-2); font-size: 0.8125rem; }
 
-    /* ---------- Responsive chrome ---------- */
-    @media (max-width: 900px) {
-      .brand h1 { font-size: 0.95rem; }
-      .shared-bar-hint { display: none; }
+    /* ---------- Activity log drawer ---------- */
+    .console-drawer {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 55;
+      height: var(--drawer-height, 280px);
+      max-height: 72vh;
+      min-height: 42px;
+      display: flex;
+      flex-direction: column;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+      box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.08);
+      transform: translateY(calc(100% - 42px));
+      transition: transform 180ms ease;
     }
-    @media (max-width: 767px) {
-      .page { padding: var(--space-3) var(--space-3); }
-      .navbar-inner { flex-wrap: wrap; padding: 10px 12px; }
+    .console-drawer.open { transform: translateY(0); }
+    .console-drawer.resizing { transition: none; }
+    .console-resize {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: -4px;
+      height: 8px;
+      cursor: ns-resize;
+      display: none;
+    }
+    .console-drawer.open .console-resize { display: block; }
+    .console-head {
+      flex: none;
+      height: 42px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 12px;
+      border-bottom: 1px solid transparent;
+    }
+    .console-drawer.open .console-head { border-bottom-color: var(--border-subtle); }
+    .console-toggle {
+      flex: 1;
+      min-width: 0;
+      height: 34px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 8px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: left;
+    }
+    .console-toggle:hover { background: var(--surface-subtle); }
+    .console-preview {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 400;
+      color: var(--ink-muted);
+    }
+    .console-drawer.open .console-preview { display: none; }
+    .console-chevron {
+      margin-left: auto;
+      display: inline-flex;
+      transition: transform var(--t-fast);
+    }
+    .console-drawer.open .console-chevron { transform: rotate(180deg); }
+
+    #log {
+      flex: 1;
+      min-height: 0;
+      margin: 0;
+      padding: 10px 14px;
+      overflow: auto;
+      background: var(--surface-subtle);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* ---------- Toast notifications ---------- */
+    .toast-region {
+      position: fixed;
+      right: 16px;
+      bottom: 56px;
+      z-index: 90;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-width: min(360px, calc(100vw - 32px));
+      pointer-events: none;
+    }
+    .toast {
+      pointer-events: auto;
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: var(--radius-md);
+      background: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-md);
+      font-size: 13px;
+    }
+    .toast.success { border-left: 3px solid var(--success); }
+    .toast.error { border-left: 3px solid var(--danger); }
+    .toast.info { border-left: 3px solid var(--accent); }
+
+    /* ---------- Converted results ---------- */
+    .result-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      background: var(--surface);
+    }
+    .result-meta {
+      min-width: 0;
+      flex: 1;
+    }
+    .result-name {
+      font-size: 13px;
+      font-weight: 600;
+      word-break: break-word;
+    }
+    .result-path {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      overflow-wrap: anywhere;
+    }
+
+    /* ---------- Responsive ---------- */
+    @media (max-width: 900px) {
+      .workbench { grid-template-columns: minmax(0, 1fr); }
+      .shared-bar { flex-wrap: wrap; }
+      .shared-bar input[type="text"] { flex-basis: calc(100% - 86px); }
+      .runtime-pills { width: 100%; }
+    }
+    @media (max-width: 640px) {
+      .navbar-inner {
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 8px 14px 0;
+      }
       .brand { flex: 1; }
       .navbar-actions { order: 2; }
-      .tabs { order: 3; flex-basis: 100%; justify-content: stretch; }
-      .tabs-inner { display: flex; width: 100%; }
-      button.tab { flex: 1; justify-content: center; }
-      .shared-bar { flex-wrap: wrap; }
-      .shared-bar label { flex-basis: 100%; }
-      .controls { flex-direction: column; }
-      .controls button { width: 100%; }
-      .card { padding: var(--space-4); }
-      textarea { height: 100px; }
+      .tabs {
+        order: 3;
+        flex-basis: 100%;
+        border-top: 1px solid var(--border-subtle);
+      }
+      .tab {
+        flex: 1;
+        justify-content: center;
+        min-height: 44px;
+        padding: 0 8px;
+        font-size: 13px;
+      }
+      .shell { padding: 12px 14px 24px; }
+      .panel { padding: 14px; }
+      .segmented { grid-template-columns: 1fr; }
+      .actions-bar { flex-direction: column-reverse; align-items: stretch; }
+      .shared-bar input[type="text"] { flex-basis: 100%; }
     }
-</style>
+  </style>
 </head>
 <body>
-  <a class="skip-link" href="#view-download">Skip to download form</a>
+  <svg hidden aria-hidden="true">
+    <defs>
+      <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></symbol>
+      <symbol id="i-convert" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m10 9 5 3-5 3z"/></symbol>
+      <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></symbol>
+      <symbol id="i-folder" viewBox="0 0 24 24"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></symbol>
+      <symbol id="i-paste" viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></symbol>
+      <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></symbol>
+      <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></symbol>
+      <symbol id="i-chevron-up" viewBox="0 0 24 24"><polyline points="18 15 12 9 6 15"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></symbol>
+    </defs>
+  </svg>
+
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="status-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
   <header class="navbar">
     <div class="navbar-inner">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true"><i data-lucide="arrow-down-to-line"></i></span>
-        <h1>Universal Web Video Downloader — C3</h1>
+        <span class="brand-mark" aria-hidden="true">
+          <svg class="icon"><use href="#i-download"/></svg>
+        </span>
+        <h1>Video Downloader</h1>
       </div>
 
-      <nav class="tabs" aria-label="Features">
-        <div class="tabs-inner" role="tablist">
-          <button id="tab-download" class="tab" type="button" role="tab" aria-selected="true" aria-controls="view-download">
-            <i data-lucide="download" aria-hidden="true"></i><span>Download</span>
-          </button>
-          <button id="tab-convert" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-convert" tabindex="-1">
-            <i data-lucide="file-video" aria-hidden="true"></i><span>Convert to MP4</span>
-          </button>
-        </div>
+      <nav class="tabs" aria-label="Workspace views" role="tablist">
+        <button id="tab-download" class="tab" type="button" role="tab" aria-selected="true" aria-controls="view-download">
+          <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
+          <span>Download</span>
+        </button>
+        <button id="tab-convert" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-convert" tabindex="-1">
+          <svg class="icon" aria-hidden="true"><use href="#i-convert"/></svg>
+          <span>Convert</span>
+        </button>
+        <button id="tab-history" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-history" tabindex="-1">
+          <svg class="icon" aria-hidden="true"><use href="#i-history"/></svg>
+          <span>History</span>
+          <span id="history-tab-badge" class="tab-badge" hidden>0</span>
+        </button>
       </nav>
 
       <div class="navbar-actions">
-        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle dark mode">
-          <span id="theme-icon"><i data-lucide="moon" aria-hidden="true"></i></span>
+        <button id="theme-toggle" class="icon-btn" type="button" aria-label="Switch to dark theme" title="Toggle theme">
+          <svg id="theme-icon" class="icon" aria-hidden="true"><use href="#i-moon"/></svg>
         </button>
       </div>
     </div>
   </header>
 
-  <div class="page">
-    <section id="shared-bar" class="shared-bar" aria-label="Output folder">
-      <span class="shared-bar-icon" aria-hidden="true"><i data-lucide="folder-open"></i></span>
-      <label for="base_dir">Output folder</label>
-      <input type="text" id="base_dir" placeholder="Output folder" value="{{ default_base }}">
-      <span class="small shared-bar-hint">Downloads and conversions are saved here.</span>
+  <main id="main-content" class="shell" tabindex="-1">
+    <section id="shared-bar" class="shared-bar" aria-label="Output folder and tools">
+      <label for="base_dir">
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-folder"/></svg>
+        <span>Save to</span>
+      </label>
+      <input type="text" id="base_dir" value="{{ default_base }}" placeholder="Output folder path">
+      <div class="runtime-pills" aria-label="Local tool status">
+        {% if ffmpeg_available %}
+        <span id="status-ffmpeg" class="runtime-pill ok" title="ffmpeg is available for MP4 conversion">
+          <span class="runtime-dot" aria-hidden="true"></span>ffmpeg ok
+        </span>
+        {% else %}
+        <span id="status-ffmpeg" class="runtime-pill missing" title="Install ffmpeg to enable MP4 conversion">
+          <span class="runtime-dot" aria-hidden="true"></span>ffmpeg missing
+        </span>
+        {% endif %}
+        {% if js_runtimes %}
+        <span id="status-js" class="runtime-pill ok" title="JavaScript runtime available for YouTube signatures">
+          <span class="runtime-dot" aria-hidden="true"></span>JS: {{ js_runtimes | join(', ') }}
+        </span>
+        {% else %}
+        <span id="status-js" class="runtime-pill missing" title="Install deno, node, or bun if YouTube returns HTTP 403">
+          <span class="runtime-dot" aria-hidden="true"></span>JS runtime missing
+        </span>
+        {% endif %}
+      </div>
     </section>
 
-    <div class="wrap">
-      <!-- Column 1: Download form -->
-      <section id="view-download" class="card flexcol col-form" role="tabpanel" aria-labelledby="tab-download">
+    <div id="workbench-grid" class="workbench">
+      <!-- Download form -->
+      <section id="view-download" class="panel stack" role="tabpanel" aria-labelledby="tab-download">
         <div>
-          <h2>Download videos</h2>
-          <div class="small">Paste URLs (one per line). Drag &amp; drop is supported. You can also paste from clipboard.</div>
-        </div>
-
-        <div class="dropzone" id="dropzone" role="button" aria-label="Drop URLs here" tabindex="0">
-          <i data-lucide="link" aria-hidden="true"></i>
-          <span>Drop URLs here or paste into the textarea below</span>
-        </div>
-
-        <textarea id="urls" placeholder="https://www.youtube.com/watch?v=...
-https://x.com/...
-https://www.facebook.com/...
-https://www.instagram.com/...
-https://www.reddit.com/...
-https://www.tiktok.com/..." aria-label="Video URLs"></textarea>
-
-        <div id="platform-chips" class="platform-chips" aria-label="Detected platforms"></div>
-
-        <div id="url-validation" class="error-inline" role="alert">Please enter at least one URL.</div>
-
-        <div class="options-grid">
-          <label class="toggle"><input type="checkbox" id="best" checked><span>Auto best quality</span></label>
-          <label class="toggle"><input type="checkbox" id="audio_only"><span>Audio (MP3)</span></label>
-          <label class="toggle"><input type="checkbox" id="download_playlist"><span>Allow playlist</span></label>
-          <label class="toggle"><input type="checkbox" id="convert_mp4"><span>Convert to MP4</span></label>
+          <h2 class="panel-title">Download videos</h2>
+          <p class="panel-sub">Supports YouTube, X, Facebook, Instagram, Reddit, and TikTok.</p>
         </div>
 
         <div>
-          <label class="field-label" for="format_code">Format code (optional)</label>
-          <input type="text" id="format_code" placeholder="leave blank to auto-select best" style="width:100%">
-          <p class="helper-text">e.g. <code>248+251</code> or <code>best</code>. Leave blank to auto-select best quality.</p>
+          <div class="field-header">
+            <label class="field-label" for="urls">Video URLs</label>
+            <div class="row">
+              <button id="choose_clipboard" type="button" class="btn btn-ghost">
+                <svg class="icon icon-sm" aria-hidden="true"><use href="#i-paste"/></svg>
+                <span>Paste</span>
+              </button>
+              <button id="clear_urls" type="button" class="btn btn-ghost" hidden>Clear</button>
+            </div>
+          </div>
+          <textarea id="urls" placeholder="Paste or drop one URL per line" aria-describedby="urls-hint"></textarea>
+          <p id="urls-hint" class="field-hint">Drop links directly into this box. Files are organized into subfolders by platform.</p>
         </div>
 
-        <div class="row">
-          <button id="choose_clipboard" type="button" class="secondary"><i data-lucide="clipboard-paste" aria-hidden="true"></i>Paste from clipboard</button>
-          <button id="list_formats" type="button" class="secondary"><i data-lucide="list-video" aria-hidden="true"></i>List formats (first URL)</button>
+        <div id="platform-chips" class="platform-chips" aria-label="Detected platforms" hidden></div>
+
+        <div id="url-validation" class="inline-alert error" role="alert" hidden>
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-alert"/></svg>
+          <span id="url-validation-text">Enter at least one URL to start.</span>
         </div>
 
-        <div class="controls">
-          <button id="start" type="button"><i data-lucide="play" aria-hidden="true"></i>Start Download</button>
-          <button id="batch" type="button" class="secondary"><i data-lucide="layers" aria-hidden="true"></i>Queue Job</button>
+        <fieldset class="quality-group">
+          <legend>Quality</legend>
+          <div class="segmented">
+            <label class="segmented-option">
+              <input type="radio" name="quality_mode" value="best" checked>
+              <span>Best video</span>
+            </label>
+            <label class="segmented-option">
+              <input type="radio" name="quality_mode" value="audio">
+              <span>Audio (MP3)</span>
+            </label>
+            <label class="segmented-option">
+              <input type="radio" name="quality_mode" value="custom">
+              <span>Format ID</span>
+            </label>
+          </div>
+          <div id="format-code-wrap" class="format-row" hidden>
+            <input type="text" id="format_code" placeholder="e.g. 248+251 or best" aria-label="Custom format code">
+            <button id="list_formats" type="button" class="btn btn-secondary">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-list"/></svg>
+              <span>Choose format</span>
+            </button>
+          </div>
+        </fieldset>
+
+        <div id="format-picker" class="format-picker" hidden>
+          <div class="format-picker-head">
+            <input type="text" id="format-filter" placeholder="Filter by container, resolution, or ID" aria-label="Filter formats">
+            <button id="format-picker-close" type="button" class="btn btn-ghost" aria-label="Close format picker">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-x"/></svg>
+            </button>
+          </div>
+          <div class="format-table-wrap">
+            <table class="format-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Ext</th>
+                  <th>Details</th>
+                  <th class="format-num">Size</th>
+                </tr>
+              </thead>
+              <tbody id="format-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="check-row">
+          <label class="check">
+            <input type="checkbox" id="download_playlist">
+            <span>Download full playlist</span>
+          </label>
+          <label id="convert-mp4-label" class="check">
+            <input type="checkbox" id="convert_mp4" {% if not ffmpeg_available %}disabled{% endif %}>
+            <span>Save as MP4</span>
+          </label>
+        </div>
+        {% if not ffmpeg_available %}
+        <div class="inline-alert warning">
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-alert"/></svg>
+          <span>Install ffmpeg (for example <code>brew install ffmpeg</code>) to enable MP4 conversion.</span>
+        </div>
+        {% endif %}
+
+        <div class="actions-bar">
+          <button id="start" type="button" class="btn">
+            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-download"/></svg>
+            <span>Download</span>
+          </button>
         </div>
       </section>
 
-      <!-- Column 1 (alt): Convert an existing video to MP4 -->
-      <section id="view-convert" class="card flexcol col-form" role="tabpanel" aria-labelledby="tab-convert" hidden>
+      <!-- Convert form -->
+      <section id="view-convert" class="panel stack" role="tabpanel" aria-labelledby="tab-convert" hidden>
         <div>
-          <h2>Convert to MP4</h2>
-          <div class="small">Already have a video (for example a <code>.webm</code> downloaded with another app)? Upload it here and it is converted to MP4 with ffmpeg. Results are saved to <code>&lt;output folder&gt;/Uploads</code>; your original file stays untouched.</div>
+          <h2 class="panel-title">Convert video to MP4</h2>
+          <p class="panel-sub">Converted files are saved in the Uploads subfolder. Originals stay untouched.</p>
         </div>
 
-        <div class="dropzone" id="upload-dropzone" role="button" tabindex="0" aria-label="Drop video files here or click to choose files">
-          <i data-lucide="upload-cloud" aria-hidden="true"></i>
-          <span>Drop video files here or click to choose files</span>
+        {% if not ffmpeg_available %}
+        <div class="inline-alert warning">
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-alert"/></svg>
+          <span>ffmpeg is not installed, so uploads cannot be converted right now.</span>
+        </div>
+        {% endif %}
+
+        <div class="upload-dropzone" id="upload-dropzone" role="button" tabindex="0" aria-label="Drop video files here or choose files">
+          <svg class="icon icon-lg" aria-hidden="true"><use href="#i-upload"/></svg>
+          <strong>Drop video files here or browse</strong>
+          <span>WEBM, MKV, MOV, AVI, M4V, FLV, WMV, MPG, TS, OGV</span>
         </div>
         <input type="file" id="upload_files" multiple accept=".webm,.mkv,.mov,.avi,.m4v,.flv,.wmv,.mpg,.mpeg,.ts,.ogv,video/*" hidden>
-        <div class="small" id="upload-selection">No files selected.</div>
 
-        <div class="controls">
-          <button id="convert_upload" class="accent" type="button"><i data-lucide="repeat" aria-hidden="true"></i>Convert Uploaded Files to MP4</button>
+        <div id="upload-selection-head" class="field-header" hidden>
+          <span class="field-label" id="upload-selection-count">Selected files</span>
+          <button id="clear_uploads" type="button" class="btn btn-ghost">Clear all</button>
+        </div>
+        <div id="upload-selection" class="file-list"></div>
+
+        <div id="upload-validation" class="inline-alert error" role="alert" hidden>
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#i-alert"/></svg>
+          <span id="upload-validation-text">Choose at least one video file to convert.</span>
+        </div>
+
+        <div class="actions-bar">
+          <button id="convert_upload" type="button" class="btn" {% if not ffmpeg_available %}disabled{% endif %}>
+            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-convert"/></svg>
+            <span>Convert to MP4</span>
+          </button>
         </div>
       </section>
 
-      <!-- Column 2: activity for the active feature -->
-      <section id="activity-download" class="card flexcol col-activity" aria-label="Active download jobs">
-        <h2>Active Jobs</h2>
-        <div id="active-jobs">
-          <div class="empty-state" id="active-jobs-empty">No active jobs.</div>
+      <!-- Right column (Download): Unified Queue -->
+      <aside id="queue-panel" class="panel stack" aria-label="Download queue">
+        <div class="panel-head" style="margin-bottom:0;">
+          <h2>Queue</h2>
+          <span id="queue-count" class="tab-badge">0</span>
         </div>
-      </section>
-
-      <section id="activity-convert" class="card flexcol col-activity" aria-label="Conversion results" hidden>
-        <h2>Conversion Results</h2>
-        <div id="upload-results" class="flexcol">
-          <div class="empty-state">No conversions yet. Converted files will appear here.</div>
+        <div id="active-jobs" class="queue-list">
+          <div class="empty-state" id="active-jobs-empty">
+            <strong>No active jobs</strong>
+            <span>Paste a URL and choose Download to add one.</span>
+          </div>
         </div>
-      </section>
+      </aside>
 
-      <!-- Column 3: queue + history (shared by both features) -->
-      <aside id="side-panel" class="card flexcol col-side">
-        <section>
-          <h2>Pending Jobs</h2>
-          <div id="jobs" class="jobs"></div>
-        </section>
+      <!-- Right column (Convert): Conversion results -->
+      <aside id="activity-convert" class="panel stack" aria-label="Conversion results" hidden>
+        <div class="panel-head" style="margin-bottom:0;">
+          <h2>Converted files</h2>
+        </div>
+        <div id="upload-results" class="stack">
+          <div class="empty-state">
+            <strong>No conversions yet</strong>
+            <span>Completed MP4 files and any errors appear here.</span>
+          </div>
+        </div>
+      </aside>
 
-        <section class="side-section flexcol">
-          <h2>Download history</h2>
-          <div id="history" class="history"></div>
-          <div id="history-pagination" class="history-pagination" hidden>
-            <span id="history-count" class="small"></span>
-            <button id="history_load_more" type="button" class="secondary">Load more</button>
+      <!-- Dedicated History tab -->
+      <section id="view-history" class="panel stack" role="tabpanel" aria-labelledby="tab-history" hidden>
+        <div class="panel-head" style="margin-bottom:0;">
+          <div>
+            <h2>History</h2>
+            <p class="panel-sub">Recent downloads and MP4 conversions.</p>
           </div>
           <div class="row">
-            <button id="refresh_history" type="button" class="secondary"><i data-lucide="refresh-cw" aria-hidden="true"></i>Refresh History</button>
-            <button id="download_history" type="button" class="secondary"><i data-lucide="download" aria-hidden="true"></i>Export History</button>
+            <button id="refresh_history" type="button" class="btn btn-secondary btn-sm">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-refresh"/></svg>
+              <span>Refresh</span>
+            </button>
+            <button id="download_history" type="button" class="btn btn-secondary btn-sm">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-download"/></svg>
+              <span>Export JSON</span>
+            </button>
           </div>
-        </section>
-      </aside>
-    </div>
-  </div>
-
-  <!-- Shared live log: collapsible console drawer, reachable from both features -->
-  <div id="console-drawer" class="console-drawer">
-    <div class="console-head">
-      <button id="console-toggle" type="button" aria-expanded="false" aria-controls="console-drawer">
-        <i data-lucide="terminal" aria-hidden="true"></i><span>Live Log</span>
-        <span class="console-chevron" aria-hidden="true"><i data-lucide="chevron-up"></i></span>
-      </button>
-      <button id="clearlogs" type="button" class="secondary console-clear"><i data-lucide="eraser" aria-hidden="true"></i><span>Clear</span></button>
-    </div>
-    <div id="log" aria-live="polite" aria-label="Live download log">No job started yet.</div>
-  </div>
-
-  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
-<script>
-  const logEl = document.getElementById("log");
-  const jobsEl = document.getElementById("jobs");
-  const historyEl = document.getElementById("history");
-  const activeJobsEl = document.getElementById("active-jobs");
-  const activeJobsEmptyEl = document.getElementById("active-jobs-empty");
-
-  let sse = null;
-  let currentJob = null;
-  const jobCards = {};
-  const jobState = {};   // job_id -> {error: bool, saved: bool}
-  const HISTORY_PAGE_SIZE = 5;    // history entries rendered per page
-  let historyOffset = 0;          // history entries currently on screen
-  let historyTotal = 0;           // total history entries available
-
-  function appendLog(text){
-    logEl.textContent += text + "\n";
-    logEl.scrollTop = logEl.scrollHeight;
-  }
-  function clearLog(){
-    logEl.textContent = "";
-  }
-
-  function escapeHtml(s){
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-  }
-
-  // Copy helper: prefers the async Clipboard API and falls back to the
-  // legacy execCommand path, which still works when the permission prompt
-  // is denied. Reports the result in the log instead of using alert(),
-  // which would block the browser tab.
-  function copyToClipboard(text){
-    const fallback = ()=>{
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.setAttribute("readonly","");
-      ta.style.position = "fixed";
-      ta.style.top = "-1000px";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      let ok = false;
-      try { ok = document.execCommand("copy"); } catch(e){ ok = false; }
-      document.body.removeChild(ta);
-      return ok;
-    };
-    const done = (ok)=> appendLog(ok ? "Copied path to clipboard." : "Could not copy path to clipboard.");
-    if(navigator.clipboard && navigator.clipboard.writeText){
-      navigator.clipboard.writeText(text)
-        .then(()=> done(true))
-        .catch(()=> done(fallback()));
-    } else {
-      done(fallback());
-    }
-  }
-
-  document.getElementById("theme-toggle").addEventListener("click", (e)=>{
-    const html = document.documentElement;
-    const isDark = html.getAttribute("data-theme") === "dark";
-    if(isDark) html.removeAttribute("data-theme");
-    else html.setAttribute("data-theme","dark");
-    const themeIconEl = document.getElementById("theme-icon");
-    themeIconEl.innerHTML = '<i data-lucide="' + (isDark ? "moon" : "sun") + '" aria-hidden="true"></i>';
-    refreshIcons();
-  });
-
-  // Drag & drop
-  const drop = document.getElementById("dropzone");
-  drop.addEventListener("dragover", (ev)=>{ ev.preventDefault(); drop.classList.add("drag-over"); });
-  drop.addEventListener("dragleave", (ev)=>{ ev.preventDefault(); drop.classList.remove("drag-over"); });
-  drop.addEventListener("drop", (ev)=>{
-    ev.preventDefault();
-    drop.classList.remove("drag-over");
-    const items = ev.dataTransfer.items;
-    for(let i=0;i<ev.dataTransfer.items.length;i++){
-      const it = ev.dataTransfer.items[i];
-      if(it.kind === 'string'){
-        it.getAsString(s => {
-          document.getElementById("urls").value += s + "\n";
-          updatePlatformChips();
-        });
-      }
-    }
-  });
-  drop.addEventListener("keydown", (e)=>{ if(e.key==="Enter"||e.key===" "){ e.preventDefault(); drop.click(); } });
-
-  // Real-time platform detection
-  function detectPlatform(url){
-    try { var host = (new URL(url)).hostname.toLowerCase(); } catch(e){ return "Other"; }
-    const platforms = {
-      "YouTube": ["youtube.com","youtu.be"],
-      "X": ["x.com","twitter.com","t.co"],
-      "Facebook": ["facebook.com","fb.watch","m.facebook.com"],
-      "Instagram": ["instagram.com","www.instagram.com","instagr.am"],
-      "Reddit": ["reddit.com","v.redd.it"],
-      "TikTok": ["tiktok.com","www.tiktok.com"]
-    };
-    for(const [platform, domains] of Object.entries(platforms)){
-      for(const d of domains){ if(host.includes(d)) return platform; }
-    }
-    return "Other";
-  }
-
-  function updatePlatformChips(){
-    const container = document.getElementById("platform-chips");
-    const urls = document.getElementById("urls").value.split("\n").map(s=>s.trim()).filter(Boolean);
-    const seen = new Set();
-    container.innerHTML = "";
-    urls.forEach(u=>{
-      const p = detectPlatform(u);
-      if(seen.has(p)) return;
-      seen.add(p);
-      const chip = document.createElement("span");
-      chip.className = "platform-chip " + p.toLowerCase();
-      chip.textContent = p;
-      container.appendChild(chip);
-    });
-  }
-
-  document.getElementById("urls").addEventListener("input", ()=>{
-    updatePlatformChips();
-    const valErr = document.getElementById("url-validation");
-    valErr.style.display = "none";
-  });
-
-  // clipboard paste
-  document.getElementById("choose_clipboard").addEventListener("click", async ()=>{
-    try {
-      const txt = await navigator.clipboard.readText();
-      document.getElementById("urls").value += txt + "\n";
-      updatePlatformChips();
-    } catch (e) {
-      alert("Failed to read clipboard. Paste manually.");
-    }
-  });
-
-  // List formats for first URL
-  document.getElementById("list_formats").addEventListener("click", async ()=>{
-    const urls = document.getElementById("urls").value.split("\n").map(s=>s.trim()).filter(Boolean);
-    if(!urls.length){ alert("Paste at least one URL"); return; }
-    const first = urls[0];
-    appendLog("Fetching formats for: " + first);
-    try {
-      const resp = await fetch("/list_formats", {
-        method:"POST", headers: {'Content-Type':'application/json'}, body: JSON.stringify({url:first})
-      });
-      const data = await resp.json();
-      if(data.ok){
-        let out = "Formats (format_id - ext - note - size)\n\n";
-        data.formats.forEach(f=>{
-          out += `${f.format_id} — ${f.ext} — ${f.format_note || ''} ${f.height||''} ${f.filesize ? '('+f.filesize+' bytes)':''}\n`;
-        });
-        alert(out);
-      } else {
-        alert("Failed: "+(data.error||"unknown"));
-      }
-    } catch (e) {
-      alert("Error listing formats: "+e);
-    }
-  });
-
-  function createJobCard(job_id, urls){
-    if(jobCards[job_id]) return jobCards[job_id];
-    const card = document.createElement("div");
-    card.className = "job-card";
-    card.id = "job-card-" + job_id;
-    const shortId = job_id.length > 8 ? job_id.slice(0,8) : job_id;
-    const urlList = urls.map(u=>`<div>${u}</div>`).join("");
-    card.innerHTML = `
-      <div class="job-card-header">
-        <div>
-          <div class="job-id">Job ${shortId}</div>
-          <div class="job-urls">${urlList}</div>
         </div>
-        <div class="job-status running" id="job-status-${job_id}">● Running</div>
-      </div>
-      <div class="job-progress"><div class="job-progress-bar" id="job-progress-${job_id}"></div></div>
-      <div class="job-actions">
-        <button type="button" onclick="startStream('${job_id}')" aria-label="View live log for job ${shortId}">View log</button>
-      </div>
-      <div class="job-saved" id="job-saved-${job_id}"></div>
-    `;
-    activeJobsEl.insertBefore(card, activeJobsEmptyEl);
-    activeJobsEmptyEl.style.display = "none";
-    jobCards[job_id] = card;
-    jobState[job_id] = {error: false, saved: false};
-    return card;
-  }
+        <div id="history" class="history-list"></div>
+        <div id="history-pagination" class="history-pagination" hidden>
+          <span id="history-count" class="mono"></span>
+          <button id="history_load_more" type="button" class="btn btn-secondary btn-sm">Load more</button>
+        </div>
+      </section>
+    </div>
+  </main>
 
-  function updateJobCard(job_id, msg){
-    const card = jobCards[job_id];
-    if(!card) return;
-    const statusEl = document.getElementById("job-status-" + job_id);
-    const progressBar = document.getElementById("job-progress-" + job_id);
-    const savedEl = document.getElementById("job-saved-" + job_id);
+  <!-- Shared collapsible + resizable activity log drawer -->
+  <section id="console-drawer" class="console-drawer" aria-label="Activity log">
+    <div id="console-resize" class="console-resize" aria-hidden="true"></div>
+    <div class="console-head">
+      <button id="console-toggle" class="console-toggle" type="button" aria-expanded="false" aria-controls="log">
+        <svg class="icon icon-sm" aria-hidden="true"><use href="#i-terminal"/></svg>
+        <span>Activity log</span>
+        <span id="console-preview" class="console-preview">Idle</span>
+        <span class="console-chevron" aria-hidden="true">
+          <svg class="icon icon-sm"><use href="#i-chevron-up"/></svg>
+        </span>
+      </button>
+      <button id="clearlogs" type="button" class="btn btn-ghost">Clear</button>
+    </div>
+    <pre id="log" aria-label="Raw job output">No job started yet.
+</pre>
+  </section>
 
-    const lower = msg.toLowerCase();
-    if(lower.includes("downloading:") && lower.includes("%")){
-      const m = msg.match(/([0-9.]+)%/);
-      if(m && progressBar){ progressBar.style.width = m[1] + "%"; }
-      if(statusEl){ statusEl.className = "job-status running"; statusEl.textContent = "● Downloading"; }
-    } else if(lower.includes("✅ saved:") || lower.includes("saved:")){
-      if(jobState[job_id]) jobState[job_id].saved = true;
-      if(statusEl){ statusEl.className = "job-status done"; statusEl.textContent = "● Completed"; }
-      if(progressBar){ progressBar.style.width = "100%"; progressBar.style.background = "var(--color-accent)"; }
-      const path = msg.replace(/.*✅[ ]*Saved:[ ]*/i, "").replace(/.*Saved:[ ]*/i, "").trim();
-      if(savedEl && path){
-        savedEl.innerHTML = "💾 Saved: <a href='#' class='copy-path' data-path='" + escapeHtml(path) + "'>" + escapeHtml(path) + "</a>";
-        const link = savedEl.querySelector(".copy-path");
-        if(link){
-          link.addEventListener("click", (ev)=>{
-            ev.preventDefault();
-            copyToClipboard(link.getAttribute("data-path"));
-          });
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+
+  <script>
+    const DEFAULT_BASE = {{ default_base | tojson }};
+    const FFMPEG_AVAILABLE = {{ ffmpeg_available | tojson }};
+    const HISTORY_PAGE_SIZE = 10;
+
+    const logEl = document.getElementById("log");
+    const consolePreviewEl = document.getElementById("console-preview");
+    const consoleDrawerEl = document.getElementById("console-drawer");
+    const consoleToggleEl = document.getElementById("console-toggle");
+    const consoleResizeEl = document.getElementById("console-resize");
+    const toastRegionEl = document.getElementById("toast-region");
+    const announcerEl = document.getElementById("status-announcer");
+
+    const urlsEl = document.getElementById("urls");
+    const clearUrlsBtn = document.getElementById("clear_urls");
+    const platformChipsEl = document.getElementById("platform-chips");
+    const urlValidationEl = document.getElementById("url-validation");
+    const urlValidationTextEl = document.getElementById("url-validation-text");
+    const formatCodeWrapEl = document.getElementById("format-code-wrap");
+    const formatCodeEl = document.getElementById("format_code");
+    const convertMp4El = document.getElementById("convert_mp4");
+    const convertMp4LabelEl = document.getElementById("convert-mp4-label");
+    const formatPickerEl = document.getElementById("format-picker");
+    const formatFilterEl = document.getElementById("format-filter");
+    const formatTableBodyEl = document.getElementById("format-table-body");
+
+    const activeJobsEl = document.getElementById("active-jobs");
+    const activeJobsEmptyEl = document.getElementById("active-jobs-empty");
+    const queueCountEl = document.getElementById("queue-count");
+    const uploadInputEl = document.getElementById("upload_files");
+    const uploadDropEl = document.getElementById("upload-dropzone");
+    const uploadSelectionEl = document.getElementById("upload-selection");
+    const uploadSelectionHeadEl = document.getElementById("upload-selection-head");
+    const uploadSelectionCountEl = document.getElementById("upload-selection-count");
+    const uploadValidationEl = document.getElementById("upload-validation");
+    const uploadValidationTextEl = document.getElementById("upload-validation-text");
+    const uploadResultsEl = document.getElementById("upload-results");
+
+    const historyEl = document.getElementById("history");
+    const historyTabBadgeEl = document.getElementById("history-tab-badge");
+    const historyPaginationEl = document.getElementById("history-pagination");
+    const historyCountEl = document.getElementById("history-count");
+    const historyLoadMoreBtn = document.getElementById("history_load_more");
+
+    const tabDownloadEl = document.getElementById("tab-download");
+    const tabConvertEl = document.getElementById("tab-convert");
+    const tabHistoryEl = document.getElementById("tab-history");
+    const viewDownloadEl = document.getElementById("view-download");
+    const viewConvertEl = document.getElementById("view-convert");
+    const viewHistoryEl = document.getElementById("view-history");
+    const queuePanelEl = document.getElementById("queue-panel");
+    const activityConvertEl = document.getElementById("activity-convert");
+    const workbenchGridEl = document.getElementById("workbench-grid");
+
+    let sse = null;
+    let currentJob = null;
+    let loadedFormats = [];
+    let selectedUploads = [];
+    let historyOffset = 0;
+    let historyTotal = 0;
+    const jobData = new Map(); // job_id -> {id, title, kind, urls, status, progress, speed, eta, saved[], errors[]}
+
+    function escapeHtml(value) {
+      return String(value == null ? "" : value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function announce(message) {
+      announcerEl.textContent = "";
+      requestAnimationFrame(() => { announcerEl.textContent = message; });
+    }
+
+    function showToast(message, tone = "info", duration = 3600) {
+      const el = document.createElement("div");
+      el.className = "toast " + tone;
+      el.textContent = message;
+      toastRegionEl.appendChild(el);
+      if (duration > 0) {
+        setTimeout(() => { el.remove(); }, duration);
+      }
+      if (tone === "error") announce(message);
+    }
+
+    function humanBytes(bytes) {
+      if (!bytes || !isFinite(bytes) || bytes <= 0) return "";
+      const units = ["B", "KB", "MB", "GB", "TB"];
+      let value = bytes;
+      let idx = 0;
+      while (value >= 1024 && idx < units.length - 1) {
+        value /= 1024;
+        idx += 1;
+      }
+      return (value >= 10 || idx === 0 ? value.toFixed(0) : value.toFixed(1)) + " " + units[idx];
+    }
+
+    function humanEta(seconds) {
+      if (!isFinite(seconds) || seconds < 0) return "";
+      const total = Math.round(seconds);
+      if (total < 60) return total + "s";
+      const mins = Math.floor(total / 60);
+      const secs = total % 60;
+      if (mins < 60) return secs ? `${mins}m ${secs}s` : `${mins}m`;
+      const hrs = Math.floor(mins / 60);
+      return `${hrs}h ${mins % 60}m`;
+    }
+
+    function appendLog(line) {
+      if (logEl.textContent === "No job started yet.\n") {
+        logEl.textContent = "";
+      }
+      logEl.textContent += line + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+      const trimmed = String(line || "").trim();
+      if (trimmed) consolePreviewEl.textContent = trimmed;
+    }
+
+    function clearLog() {
+      logEl.textContent = "Log cleared.\n";
+      consolePreviewEl.textContent = "Idle";
+    }
+
+    function copyToClipboard(text) {
+      const fallback = () => {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "-1000px";
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+        ta.remove();
+        return ok;
+      };
+      const done = (ok) => {
+        showToast(ok ? "Copied path to clipboard." : "Could not copy path.", ok ? "success" : "error");
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => done(true)).catch(() => done(fallback()));
+      } else {
+        done(fallback());
+      }
+    }
+
+    /* ---------- Theme ---------- */
+    const themeToggleEl = document.getElementById("theme-toggle");
+    const themeIconEl = document.getElementById("theme-icon");
+    function syncThemeButton() {
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      themeIconEl.innerHTML = `<use href="#i-${isDark ? "sun" : "moon"}"/>`;
+      themeToggleEl.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
+    }
+    themeToggleEl.addEventListener("click", () => {
+      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+      const next = isDark ? "light" : "dark";
+      document.documentElement.setAttribute("data-theme", next);
+      try { localStorage.setItem("vd-theme", next); } catch (e) {}
+      syncThemeButton();
+    });
+    syncThemeButton();
+
+    /* ---------- Platform detection ---------- */
+    function detectPlatform(url) {
+      let host = "";
+      try { host = new URL(url).hostname.toLowerCase(); } catch (e) { return "Other"; }
+      const map = {
+        YouTube: ["youtube.com", "youtu.be"],
+        X: ["x.com", "twitter.com", "t.co"],
+        Facebook: ["facebook.com", "fb.watch", "m.facebook.com"],
+        Instagram: ["instagram.com", "instagr.am"],
+        Reddit: ["reddit.com", "v.redd.it"],
+        TikTok: ["tiktok.com"],
+      };
+      for (const [name, domains] of Object.entries(map)) {
+        if (domains.some((d) => host.includes(d))) return name;
+      }
+      return "Other";
+    }
+
+    function getUrls() {
+      return urlsEl.value.split("\n").map((s) => s.trim()).filter(Boolean);
+    }
+
+    function updateUrlUi() {
+      const urls = getUrls();
+      clearUrlsBtn.hidden = urls.length === 0;
+      urlValidationEl.hidden = true;
+      const seen = new Set();
+      platformChipsEl.innerHTML = "";
+      urls.forEach((u) => {
+        const p = detectPlatform(u);
+        if (seen.has(p)) return;
+        seen.add(p);
+        const chip = document.createElement("span");
+        chip.className = "platform-chip " + p.toLowerCase();
+        chip.textContent = p;
+        platformChipsEl.appendChild(chip);
+      });
+      platformChipsEl.hidden = seen.size === 0;
+    }
+
+    urlsEl.addEventListener("input", updateUrlUi);
+    urlsEl.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      urlsEl.classList.add("drag-over");
+    });
+    urlsEl.addEventListener("dragleave", () => urlsEl.classList.remove("drag-over"));
+    urlsEl.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      urlsEl.classList.remove("drag-over");
+      const text = ev.dataTransfer && ev.dataTransfer.getData("text/plain");
+      if (text) {
+        const prefix = urlsEl.value && !urlsEl.value.endsWith("\n") ? "\n" : "";
+        urlsEl.value += prefix + text.trim() + "\n";
+        updateUrlUi();
+      }
+    });
+
+    clearUrlsBtn.addEventListener("click", () => {
+      urlsEl.value = "";
+      updateUrlUi();
+      urlsEl.focus();
+    });
+
+    document.getElementById("choose_clipboard").addEventListener("click", async () => {
+      try {
+        const txt = await navigator.clipboard.readText();
+        if (!txt.trim()) {
+          showToast("Clipboard is empty.", "info");
+          return;
         }
+        const prefix = urlsEl.value && !urlsEl.value.endsWith("\n") ? "\n" : "";
+        urlsEl.value += prefix + txt.trim() + "\n";
+        updateUrlUi();
+        showToast("Pasted URLs from clipboard.", "success");
+      } catch (e) {
+        showToast("Clipboard access blocked. Paste directly into the URL box.", "error");
       }
-    } else if(lower.includes("❌ error") || lower.includes("error:")){
-      if(jobState[job_id]) jobState[job_id].error = true;
-      if(statusEl){ statusEl.className = "job-status error"; statusEl.textContent = "● Error"; }
-      if(progressBar){ progressBar.style.background = "var(--color-destructive)"; }
-    } else if(msg === "=== JOB COMPLETE ==="){
-      // The completion message must not overwrite a real failure.
-      const st = jobState[job_id] || {error: false, saved: false};
-      if(statusEl){
-        if(st.error && !st.saved){
-          statusEl.className = "job-status error";
-          statusEl.textContent = "● Failed";
-        } else if(st.error && st.saved){
-          statusEl.className = "job-status done";
-          statusEl.textContent = "● Completed (some failed)";
-        } else {
-          statusEl.className = "job-status done";
-          statusEl.textContent = "● Completed";
-        }
-      }
-      if(progressBar){ progressBar.style.width = "100%"; }
+    });
+
+    /* ---------- Quality radio group ---------- */
+    function getQualityMode() {
+      const checked = document.querySelector('input[name="quality_mode"]:checked');
+      return checked ? checked.value : "best";
     }
-  }
 
-  // Start immediate download (spawn job and open SSE)
-  document.getElementById("start").addEventListener("click", async ()=>{
-    const valErr = document.getElementById("url-validation");
-    const payload = collectForm();
-    if(!payload.urls.length){
-      valErr.style.display = "block";
-      return;
+    function syncQualityControls() {
+      const mode = getQualityMode();
+      formatCodeWrapEl.hidden = mode !== "custom";
+      if (mode !== "custom") formatPickerEl.hidden = true;
+      const disableMp4 = mode === "audio" || !FFMPEG_AVAILABLE;
+      convertMp4El.disabled = disableMp4;
+      convertMp4LabelEl.classList.toggle("disabled", disableMp4);
+      if (mode === "audio") convertMp4El.checked = false;
     }
-    valErr.style.display = "none";
-    const resp = await fetch("/start_job", { method:"POST", body: JSON.stringify(payload), headers:{'Content-Type':'application/json'} });
-    const data = await resp.json();
-    if(data.job_id){
-      appendLog("Started job: "+data.job_id);
-      createJobCard(data.job_id, payload.urls);
-      setConsole(true);
-      openSSE(data.job_id);
-      refreshJobs();
-    } else {
-      alert("Failed to start job");
+
+    document.querySelectorAll('input[name="quality_mode"]').forEach((radio) => {
+      radio.addEventListener("change", () => {
+        syncQualityControls();
+        if (getQualityMode() === "custom") formatCodeEl.focus();
+      });
+    });
+    syncQualityControls();
+
+    /* ---------- Inline format picker ---------- */
+    function formatDetails(f) {
+      const note = String(f.format_note || "").trim();
+      const res = f.height ? `${f.height}p` : "";
+      if (res && note.toLowerCase().includes(res.toLowerCase())) return note;
+      return [res, note].filter(Boolean).join(" ") || "—";
     }
-  });
 
-  // Queue job (adds to pending jobs list but doesn't start SSE)
-  document.getElementById("batch").addEventListener("click", async ()=>{
-    const valErr = document.getElementById("url-validation");
-    const payload = collectForm();
-    if(!payload.urls.length){
-      valErr.style.display = "block";
-      return;
-    }
-    valErr.style.display = "none";
-    const resp = await fetch("/queue_job", { method:"POST", body: JSON.stringify(payload), headers:{'Content-Type':'application/json'} });
-    const data = await resp.json();
-    if(data.job_id){
-      appendLog("Queued job: "+data.job_id);
-      createJobCard(data.job_id, payload.urls);
-      refreshJobs();
-    } else alert("Failed to queue job");
-  });
-
-  document.getElementById("clearlogs").addEventListener("click", ()=> clearLog());
-
-  // ---- Upload an existing video and convert it to MP4 ----
-  const uploadInput = document.getElementById("upload_files");
-  const uploadDrop = document.getElementById("upload-dropzone");
-  const uploadSelection = document.getElementById("upload-selection");
-  const uploadResults = document.getElementById("upload-results");
-
-  function describeUploads(){
-    const files = Array.from(uploadInput.files || []);
-    uploadSelection.textContent = files.length
-      ? files.map(f => `${f.name} (${(f.size / 1048576).toFixed(1)} MB)`).join(", ")
-      : "No files selected.";
-  }
-
-  uploadDrop.addEventListener("click", ()=> uploadInput.click());
-  uploadDrop.addEventListener("keydown", (ev)=>{
-    if(ev.key === "Enter" || ev.key === " "){ ev.preventDefault(); uploadInput.click(); }
-  });
-  uploadInput.addEventListener("change", describeUploads);
-  uploadDrop.addEventListener("dragover", (ev)=>{ ev.preventDefault(); uploadDrop.classList.add("drag-over"); });
-  uploadDrop.addEventListener("dragleave", (ev)=>{ ev.preventDefault(); uploadDrop.classList.remove("drag-over"); });
-  uploadDrop.addEventListener("drop", (ev)=>{
-    ev.preventDefault();
-    uploadDrop.classList.remove("drag-over");
-    if(ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length){
-      uploadInput.files = ev.dataTransfer.files;
-      describeUploads();
-    }
-  });
-
-  // Rendered once a conversion job finishes; silently does nothing for
-  // download jobs, which have no converted files.
-  async function renderUploadResults(jobId){
-    try {
-      const resp = await fetch("/convert_result/" + encodeURIComponent(jobId));
-      if(!resp.ok) return;
-      const data = await resp.json();
-      const converted = data.converted || [];
-      const failed = data.failed || [];
-      if(!converted.length && !failed.length) return;
-      let html = "";
-      if(converted.length){
-        html += "<div><strong>Converted files</strong></div>";
-        converted.forEach(item=>{
-          html += `<div class="job-item"><div class="job-item-info"><div><a href="/converted_file/${encodeURIComponent(jobId)}/${item.index}">${escapeHtml(item.name)}</a></div><div class="small">${escapeHtml(item.path)}</div></div></div>`;
-        });
-      }
-      if(failed.length){
-        html += "<div><strong>Failed</strong></div>";
-        failed.forEach(item=>{
-          html += `<div class="error-inline" style="display:block">${escapeHtml(item.name)} — ${escapeHtml(item.error)}</div>`;
-        });
-      }
-      uploadResults.innerHTML = html;
-    } catch(e){ /* results are optional; the log already has the details */ }
-  }
-
-  document.getElementById("convert_upload").addEventListener("click", async ()=>{
-    const files = Array.from(uploadInput.files || []);
-    if(!files.length){
-      appendLog("Choose at least one video file to convert.");
-      return;
-    }
-    const fd = new FormData();
-    files.forEach(f => fd.append("video", f, f.name));
-    fd.append("base_dir", (document.getElementById("base_dir").value || "").trim() || {{ default_base | tojson }});
-    uploadResults.innerHTML = "";
-    appendLog(`Uploading ${files.length} file(s) for MP4 conversion...`);
-    try {
-      const resp = await fetch("/convert_upload", { method:"POST", body: fd });
-      const data = await resp.json().catch(()=>({}));
-      if(!resp.ok || !data.ok){
-        const message = data.error || "Upload failed";
-        appendLog("❌ " + message);
-        alert(message);
+    function renderFormatRows() {
+      const query = formatFilterEl.value.trim().toLowerCase();
+      const filtered = loadedFormats.filter((f) => {
+        if (!query) return true;
+        const hay = `${f.format_id || ""} ${f.ext || ""} ${f.format_note || ""} ${f.height || ""}`.toLowerCase();
+        return hay.includes(query);
+      });
+      if (!filtered.length) {
+        formatTableBodyEl.innerHTML = `<tr><td colspan="4" style="color:var(--ink-muted);text-align:center;padding:16px;">No matching formats.</td></tr>`;
         return;
       }
-      appendLog(`Conversion job ${data.job_id} started. Output folder: ${data.output_folder}`);
-      setConsole(true);
-      openSSE(data.job_id);
-    } catch(e){
-      appendLog("❌ Upload error: " + e);
+      const current = formatCodeEl.value.trim();
+      formatTableBodyEl.innerHTML = filtered.map((f) => {
+        const id = String(f.format_id || "");
+        const details = formatDetails(f);
+        const size = f.filesize ? humanBytes(f.filesize) : "—";
+        return `<tr data-format-id="${escapeHtml(id)}" class="${id === current ? "selected" : ""}">
+          <td class="mono"><strong>${escapeHtml(id)}</strong></td>
+          <td class="mono">${escapeHtml(f.ext || "—")}</td>
+          <td>${escapeHtml(details)}</td>
+          <td class="format-num mono">${escapeHtml(size)}</td>
+        </tr>`;
+      }).join("");
     }
-  });
 
-  // Export history
-  document.getElementById("download_history").addEventListener("click", ()=> {
-    window.location = "/export_history";
-  });
-  document.getElementById("refresh_history").addEventListener("click", refreshHistory);
-  document.getElementById("history_load_more").addEventListener("click", ()=> loadHistoryPage(false));
+    formatTableBodyEl.addEventListener("click", (ev) => {
+      const row = ev.target.closest("tr[data-format-id]");
+      if (!row) return;
+      const id = row.getAttribute("data-format-id");
+      formatCodeEl.value = id;
+      formatPickerEl.hidden = true;
+      showToast(`Selected format ${id}.`, "success");
+    });
 
-  function collectForm(){
-    return {
-      urls: document.getElementById("urls").value.split("\n").map(s=>s.trim()).filter(Boolean),
-      best: document.getElementById("best").checked,
-      audio_only: document.getElementById("audio_only").checked,
-      download_playlist: document.getElementById("download_playlist").checked,
-      convert_mp4: document.getElementById("convert_mp4").checked,
-      format_code: (document.getElementById("format_code").value || "").trim(),
-      base_dir: (document.getElementById("base_dir").value || "").trim() || {{ default_base | tojson }}
-    };
-  }
+    formatFilterEl.addEventListener("input", renderFormatRows);
+    document.getElementById("format-picker-close").addEventListener("click", () => {
+      formatPickerEl.hidden = true;
+    });
 
-  // SSE stream
-  function openSSE(job_id){
-    if(sse) sse.close();
-    sse = new EventSource("/stream/" + job_id);
-    currentJob = job_id;
-    sse.onmessage = function(e){
+    document.getElementById("list_formats").addEventListener("click", async () => {
+      const urls = getUrls();
+      if (!urls.length) {
+        urlValidationTextEl.textContent = "Enter at least one URL to list formats.";
+        urlValidationEl.hidden = false;
+        urlsEl.focus();
+        return;
+      }
+      const btn = document.getElementById("list_formats");
+      const first = urls[0];
+      btn.disabled = true;
+      appendLog("Fetching formats for: " + first);
       try {
-        const data = JSON.parse(e.data);
-        if(data.msg === null){
-          appendLog("=== JOB FINISHED ===");
-          sse.close();
-          refreshJobs();
-          refreshHistory();
-          renderUploadResults(job_id);
-        } else {
-          appendLog(data.msg);
-          updateJobCard(currentJob, data.msg);
+        const resp = await fetch("/list_formats", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: first }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) {
+          showToast(data.error || "Could not list formats.", "error");
+          appendLog("Format fetch failed: " + (data.error || "unknown error"));
+          return;
         }
-      } catch (err){
-        appendLog(e.data);
+        loadedFormats = data.formats || [];
+        formatFilterEl.value = "";
+        renderFormatRows();
+        formatPickerEl.hidden = false;
+        formatFilterEl.focus();
+      } catch (e) {
+        showToast("Network error while listing formats.", "error");
+        appendLog("Format fetch error: " + e);
+      } finally {
+        btn.disabled = false;
       }
-    };
-    sse.onerror = function(e){
-      appendLog("[Connection error - SSE probably closed]");
-      // do not auto-reconnect here; user can start another job
-    };
-  }
+    });
 
-  // refresh pending jobs
-  async function refreshJobs(){
-    const resp = await fetch("/pending_jobs");
-    const data = await resp.json();
-    jobsEl.innerHTML = "";
-    if(data.jobs && data.jobs.length){
-      data.jobs.forEach(j=>{
-        const div = document.createElement("div");
-        div.className = "job-item";
-        const detail = j.kind === "upload_conversion" ? "upload → MP4" : `${j.urls.length} urls`;
-        div.innerHTML = `<div class="job-item-info"><div><strong>${j.id}</strong></div><div class="small">${j.status} • ${detail}</div></div>
-                         <div><button type="button" onclick="startStream('${j.id}')" aria-label="View live log for job ${j.id}">View</button></div>`;
-        jobsEl.appendChild(div);
+    /* ---------- Unified queue cards ---------- */
+    function statusMeta(status) {
+      if (status === "queued") return { cls: "queued", label: "Queued" };
+      if (status === "running") return { cls: "running", label: "Running" };
+      if (status === "downloading") return { cls: "running", label: "Downloading" };
+      if (status === "processing") return { cls: "running", label: "Finalizing" };
+      if (status === "done") return { cls: "done", label: "Saved" };
+      if (status === "partial") return { cls: "warning", label: "Partial" };
+      if (status === "error") return { cls: "error", label: "Failed" };
+      return { cls: "queued", label: status };
+    }
+
+    function fallbackJobTitle(job) {
+      if (job.kind === "upload_conversion") {
+        return job.title || "Uploaded video conversion";
+      }
+      const urls = job.urls || [];
+      if (!urls.length) return "Download job";
+      const platform = detectPlatform(urls[0]);
+      if (urls.length === 1) return `${platform} video`;
+      return `${platform} (${urls.length} URLs)`;
+    }
+
+    function renderQueue() {
+      const entries = Array.from(jobData.values()).reverse();
+      queueCountEl.textContent = String(entries.length);
+      if (!entries.length) {
+        activeJobsEl.innerHTML = "";
+        activeJobsEl.appendChild(activeJobsEmptyEl);
+        activeJobsEmptyEl.hidden = false;
+        return;
+      }
+      activeJobsEmptyEl.hidden = true;
+      activeJobsEl.innerHTML = entries.map((job) => {
+        const sm = statusMeta(job.status);
+        const title = job.title || fallbackJobTitle(job);
+        const subtitle = job.kind === "upload_conversion"
+          ? "Upload to MP4"
+          : (job.urls && job.urls.length ? `${job.urls.length} URL${job.urls.length === 1 ? "" : "s"}` : "");
+        const barCls = job.status === "done" || job.status === "partial" ? "done"
+          : job.status === "error" ? "error" : "";
+        const metricsLeft = job.progress > 0 ? `${job.progress.toFixed(1)}%` : (job.status === "queued" ? "Waiting" : "");
+        const metricsRight = [job.speed, job.eta ? `ETA ${job.eta}` : ""].filter(Boolean).join(" · ");
+        const savedHtml = (job.saved || []).map((p) =>
+          `<button type="button" class="path-link" data-copy-path="${escapeHtml(p)}" title="Copy file path">
+            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"/></svg>
+            <span>${escapeHtml(p)}</span>
+          </button>`
+        ).join("");
+        const errHtml = (job.errors || []).slice(-2).map((e) =>
+          `<div class="job-error-text">${escapeHtml(e)}</div>`
+        ).join("");
+        const showBar = job.status !== "queued" || job.progress > 0;
+        return `<article class="job-card" data-job-id="${escapeHtml(job.id)}">
+          <div class="job-card-head">
+            <div style="min-width:0;flex:1;">
+              <div class="job-title">${escapeHtml(title)}</div>
+              <div class="job-meta">
+                <span>${escapeHtml(subtitle)}</span>
+              </div>
+            </div>
+            <span class="status-pill ${sm.cls}">
+              <span class="status-dot" aria-hidden="true"></span>${escapeHtml(sm.label)}
+            </span>
+          </div>
+          ${showBar ? `<div class="progress-track"><div class="progress-fill ${barCls}" style="width:${Math.min(100, Math.max(0, job.progress || 0))}%"></div></div>` : ""}
+          ${(metricsLeft || metricsRight) ? `<div class="job-metrics mono"><span>${escapeHtml(metricsLeft)}</span><span>${escapeHtml(metricsRight)}</span></div>` : ""}
+          ${savedHtml ? `<div class="job-saved-list">${savedHtml}</div>` : ""}
+          ${errHtml}
+          <div class="job-foot">
+            <span class="mono" style="font-size:11px;color:var(--ink-muted);">#${escapeHtml(job.id.slice(0, 8))}</span>
+            <button type="button" class="btn btn-secondary btn-sm" data-stream-job="${escapeHtml(job.id)}">View log</button>
+          </div>
+        </article>`;
+      }).join("");
+    }
+
+    activeJobsEl.addEventListener("click", (ev) => {
+      const copyBtn = ev.target.closest("[data-copy-path]");
+      if (copyBtn) {
+        copyToClipboard(copyBtn.getAttribute("data-copy-path"));
+        return;
+      }
+      const streamBtn = ev.target.closest("[data-stream-job]");
+      if (streamBtn) {
+        const jobId = streamBtn.getAttribute("data-stream-job");
+        setConsole(true);
+        openSSE(jobId);
+      }
+    });
+
+    function upsertJob(id, patch) {
+      const existing = jobData.get(id) || {
+        id,
+        title: "",
+        kind: "download",
+        urls: [],
+        status: "queued",
+        progress: 0,
+        speed: "",
+        eta: "",
+        saved: [],
+        errors: [],
+      };
+      Object.assign(existing, patch);
+      jobData.set(id, existing);
+      renderQueue();
+      return existing;
+    }
+
+    function applyLogMessage(jobId, msg) {
+      const job = jobData.get(jobId);
+      if (!job) return;
+
+      const titleMatch = msg.match(/^Title:\s+(.+)$/);
+      if (titleMatch) {
+        job.title = titleMatch[1].trim();
+        renderQueue();
+        return;
+      }
+
+      if (msg.startsWith("downloading:")) {
+        job.status = "downloading";
+        const pctMatch = msg.match(/([0-9]+(?:\.[0-9]+)?)%/);
+        if (pctMatch) job.progress = parseFloat(pctMatch[1]);
+        const speedMatch = msg.match(/@\s*([0-9]+)\s*B\/s/);
+        if (speedMatch) job.speed = humanBytes(parseInt(speedMatch[1], 10)) + "/s";
+        const etaMatch = msg.match(/ETA\s*([0-9]+)s/);
+        if (etaMatch) job.eta = humanEta(parseInt(etaMatch[1], 10));
+        renderQueue();
+        return;
+      }
+
+      const convLog = msg.match(/^🎬\s*Converting\s+(.+)$/);
+      if (convLog) {
+        job.status = "processing";
+        job.speed = "";
+        job.eta = "";
+        renderQueue();
+        return;
+      }
+
+      if (msg.startsWith("Processing/merging") || msg.startsWith("🔄 Converting")) {
+        job.status = "processing";
+        job.speed = "";
+        job.eta = "";
+        renderQueue();
+        return;
+      }
+
+      const savedMatch = msg.match(/^(?:✅\s*)?Saved:\s+(.+)$/);
+      if (savedMatch) {
+        const path = savedMatch[1].trim();
+        if (path && !job.saved.includes(path)) job.saved.push(path);
+        job.progress = 100;
+        job.speed = "";
+        job.eta = "";
+        if (job.status !== "error") job.status = "done";
+        renderQueue();
+        return;
+      }
+
+      if (msg.startsWith("❌")) {
+        job.errors.push(msg.replace(/^❌\s*/, "").trim());
+        job.speed = "";
+        job.eta = "";
+        job.status = "error";
+        renderQueue();
+        return;
+      }
+
+      if (msg === "=== JOB COMPLETE ===") {
+        job.speed = "";
+        job.eta = "";
+        if (job.errors.length && job.saved.length) {
+          job.status = "partial";
+          announce("Download finished with some errors.");
+        } else if (job.errors.length && !job.saved.length) {
+          job.status = "error";
+          announce("Download failed.");
+        } else {
+          job.status = "done";
+          job.progress = 100;
+          announce("Download saved.");
+        }
+        renderQueue();
+        return;
+      }
+
+      const convDone = msg.match(/^=== UPLOAD CONVERSION FINISHED:\s*(\d+)\s*converted,\s*(\d+)\s*failed\s*===$/);
+      if (convDone) {
+        const okCount = parseInt(convDone[1], 10);
+        const failCount = parseInt(convDone[2], 10);
+        job.speed = "";
+        job.eta = "";
+        job.progress = 100;
+        if (failCount > 0 && okCount > 0) {
+          job.status = "partial";
+          announce(`Conversion finished: ${okCount} saved, ${failCount} failed.`);
+        } else if (failCount > 0) {
+          job.status = "error";
+          announce("Conversion failed.");
+        } else {
+          job.status = "done";
+          announce(`Conversion saved (${okCount} file${okCount === 1 ? "" : "s"}).`);
+        }
+        renderQueue();
+      }
+    }
+
+    function collectForm() {
+      const mode = getQualityMode();
+      const customCode = formatCodeEl.value.trim();
+      return {
+        urls: getUrls(),
+        best: mode === "best",
+        audio_only: mode === "audio",
+        download_playlist: document.getElementById("download_playlist").checked,
+        convert_mp4: mode !== "audio" && convertMp4El.checked,
+        format_code: mode === "custom" ? customCode : "",
+        base_dir: document.getElementById("base_dir").value.trim() || DEFAULT_BASE,
+      };
+    }
+
+    document.getElementById("start").addEventListener("click", async () => {
+      const payload = collectForm();
+      if (!payload.urls.length) {
+        urlValidationTextEl.textContent = "Enter at least one URL to start.";
+        urlValidationEl.hidden = false;
+        urlsEl.focus();
+        return;
+      }
+      if (getQualityMode() === "custom" && !payload.format_code) {
+        urlValidationTextEl.textContent = "Enter a format ID or switch back to Best video.";
+        urlValidationEl.hidden = false;
+        formatCodeEl.focus();
+        return;
+      }
+      urlValidationEl.hidden = true;
+      const startBtn = document.getElementById("start");
+      startBtn.disabled = true;
+      try {
+        const resp = await fetch("/start_job", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.job_id) {
+          showToast(data.error || "Failed to start download.", "error");
+          return;
+        }
+        upsertJob(data.job_id, {
+          urls: payload.urls,
+          kind: "download",
+          status: "queued",
+        });
+        appendLog("Started job " + data.job_id.slice(0, 8));
+        announce("Download started.");
+        openSSE(data.job_id);
+      } catch (e) {
+        showToast("Could not reach server to start download.", "error");
+      } finally {
+        startBtn.disabled = false;
+      }
+    });
+
+    /* ---------- SSE stream ---------- */
+    function openSSE(jobId) {
+      if (sse) sse.close();
+      currentJob = jobId;
+      sse = new EventSource("/stream/" + encodeURIComponent(jobId));
+      sse.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data.msg === null) {
+            appendLog("Job finished.");
+            sse.close();
+            sse = null;
+            refreshJobs();
+            refreshHistory();
+            renderUploadResults(jobId);
+          } else {
+            appendLog(data.msg);
+            applyLogMessage(currentJob, data.msg);
+          }
+        } catch (err) {
+          appendLog(ev.data);
+        }
+      };
+      sse.onerror = () => {
+        appendLog("[Stream closed]");
+        if (sse) {
+          sse.close();
+          sse = null;
+        }
+      };
+    }
+
+    async function refreshJobs() {
+      try {
+        const resp = await fetch("/pending_jobs");
+        if (!resp.ok) return;
+        const data = await resp.json();
+        (data.jobs || []).forEach((j) => {
+          const existing = jobData.get(j.id);
+          if (existing) {
+            if (!existing.title && j.title) existing.title = j.title;
+            if (existing.status === "queued" && j.status === "running") existing.status = "running";
+          } else {
+            upsertJob(j.id, {
+              kind: j.kind || "download",
+              urls: j.urls || [],
+              status: j.status || "queued",
+              title: j.title || "",
+            });
+          }
+        });
+        renderQueue();
+      } catch (e) {}
+    }
+
+    /* ---------- Upload conversion ---------- */
+    function renderSelectedUploads() {
+      uploadValidationEl.hidden = true;
+      if (!selectedUploads.length) {
+        uploadSelectionHeadEl.hidden = true;
+        uploadSelectionEl.innerHTML = "";
+        return;
+      }
+      uploadSelectionHeadEl.hidden = false;
+      uploadSelectionCountEl.textContent = `${selectedUploads.length} file${selectedUploads.length === 1 ? "" : "s"} selected`;
+      uploadSelectionEl.innerHTML = selectedUploads.map((f, idx) =>
+        `<div class="file-row">
+          <div class="file-row-meta">
+            <div class="file-row-name">${escapeHtml(f.name)}</div>
+            <div class="file-row-size mono">${escapeHtml(humanBytes(f.size))}</div>
+          </div>
+          <button type="button" class="btn btn-ghost" data-remove-upload="${idx}" aria-label="Remove ${escapeHtml(f.name)}">
+            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-x"/></svg>
+          </button>
+        </div>`
+      ).join("");
+    }
+
+    function addUploadFiles(fileList) {
+      const incoming = Array.from(fileList || []);
+      incoming.forEach((file) => {
+        const exists = selectedUploads.some(
+          (f) => f.name === file.name && f.size === file.size && f.lastModified === file.lastModified
+        );
+        if (!exists) selectedUploads.push(file);
       });
-    } else {
-      jobsEl.innerHTML = "<div class='empty-state' style='padding:var(--space-2); text-align:center;'>No pending jobs</div>";
+      renderSelectedUploads();
     }
-  }
-  window.startStream = function(job_id){
-    openSSE(job_id);
-  }
 
-  function buildHistoryEntry(h){
-    const results = h.results || [];
-    const d = new Date(h.timestamp*1000);
-    const entry = document.createElement("div");
-    entry.className = "history-entry";
-    const platforms = new Set();
-    results.forEach(r=>{
-      if(r.url) platforms.add(detectPlatform(r.url));
-    });
-    const platformBadges = Array.from(platforms).map(p=>`<span class="platform-chip ${p.toLowerCase()}">${p}</span>`).join("");
-    const warnings = results.filter(r=>r.conversion_warning).map(r=>
-      `<div class="history-warning">⚠️ ${escapeHtml(r.conversion_warning)}</div>`
-    ).join("");
-    entry.innerHTML = `<div class="history-entry-header">
-      <div><strong>${h.id}</strong></div><div class="small">${d.toLocaleString()}</div>
-    </div>
-    <div style="margin-bottom:var(--space-2);">${platformBadges}</div>
-    <div class="history-results">Results: ${results.length} ${results.some(r=>r.error) ? "• Some failed" : ""}</div>${warnings}`;
-    return entry;
-  }
-
-  function updateHistoryPagination(){
-    const wrap = document.getElementById("history-pagination");
-    const countEl = document.getElementById("history-count");
-    const btn = document.getElementById("history_load_more");
-    if(historyTotal === 0){
-      wrap.hidden = true;
-      return;
-    }
-    wrap.hidden = false;
-    countEl.textContent = "Showing " + historyOffset + " of " + historyTotal;
-    btn.hidden = historyOffset >= historyTotal;
-  }
-
-  // Loads one page of history. reset=true starts over from the newest entry,
-  // otherwise the next page is appended to what is already on screen.
-  async function loadHistoryPage(reset){
-    const btn = document.getElementById("history_load_more");
-    const offset = reset ? 0 : historyOffset;
-    btn.disabled = true;
-    try {
-      const resp = await fetch("/history?offset=" + offset + "&limit=" + HISTORY_PAGE_SIZE);
-      const data = await resp.json();
-      const list = data.history || [];
-      historyTotal = data.total || 0;
-      if(reset){
-        historyEl.innerHTML = "";
-        historyOffset = 0;
+    uploadDropEl.addEventListener("click", () => uploadInputEl.click());
+    uploadDropEl.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") {
+        ev.preventDefault();
+        uploadInputEl.click();
       }
-      if(historyOffset === 0 && list.length === 0){
-        historyEl.innerHTML = "<div class='empty-state'>No download history yet.</div>";
+    });
+    uploadInputEl.addEventListener("change", () => {
+      addUploadFiles(uploadInputEl.files);
+      uploadInputEl.value = "";
+    });
+    uploadDropEl.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      uploadDropEl.classList.add("drag-over");
+    });
+    uploadDropEl.addEventListener("dragleave", () => uploadDropEl.classList.remove("drag-over"));
+    uploadDropEl.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      uploadDropEl.classList.remove("drag-over");
+      if (ev.dataTransfer && ev.dataTransfer.files) {
+        addUploadFiles(ev.dataTransfer.files);
+      }
+    });
+
+    uploadSelectionEl.addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-remove-upload]");
+      if (!btn) return;
+      const idx = parseInt(btn.getAttribute("data-remove-upload"), 10);
+      selectedUploads.splice(idx, 1);
+      renderSelectedUploads();
+    });
+
+    document.getElementById("clear_uploads").addEventListener("click", () => {
+      selectedUploads = [];
+      renderSelectedUploads();
+    });
+
+    async function renderUploadResults(jobId) {
+      try {
+        const resp = await fetch("/convert_result/" + encodeURIComponent(jobId));
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const converted = data.converted || [];
+        const failed = data.failed || [];
+        if (!converted.length && !failed.length) return;
+        let html = "";
+        converted.forEach((item) => {
+          html += `<div class="result-row">
+            <div class="result-meta">
+              <div class="result-name">${escapeHtml(item.name)}</div>
+              <div class="result-path">${escapeHtml(item.path)}</div>
+            </div>
+            <div class="row">
+              <button type="button" class="btn btn-secondary btn-sm" data-copy-path="${escapeHtml(item.path)}" aria-label="Copy path for ${escapeHtml(item.name)}">Copy</button>
+              <a class="btn btn-sm" href="/converted_file/${encodeURIComponent(jobId)}/${encodeURIComponent(item.index)}" style="text-decoration:none;">Save</a>
+            </div>
+          </div>`;
+        });
+        failed.forEach((item) => {
+          html += `<div class="inline-alert error">
+            <svg class="icon icon-sm" aria-hidden="true"><use href="#i-alert"/></svg>
+            <span><strong>${escapeHtml(item.name)}</strong>: ${escapeHtml(item.error)}</span>
+          </div>`;
+        });
+        uploadResultsEl.innerHTML = html;
+      } catch (e) {}
+    }
+
+    uploadResultsEl.addEventListener("click", (ev) => {
+      const copyBtn = ev.target.closest("[data-copy-path]");
+      if (copyBtn) copyToClipboard(copyBtn.getAttribute("data-copy-path"));
+    });
+
+    document.getElementById("convert_upload").addEventListener("click", async () => {
+      if (!selectedUploads.length) {
+        uploadValidationTextEl.textContent = "Choose at least one video file to convert.";
+        uploadValidationEl.hidden = false;
+        return;
+      }
+      uploadValidationEl.hidden = true;
+      const btn = document.getElementById("convert_upload");
+      btn.disabled = true;
+      const fd = new FormData();
+      selectedUploads.forEach((f) => fd.append("video", f, f.name));
+      fd.append("base_dir", document.getElementById("base_dir").value.trim() || DEFAULT_BASE);
+      uploadResultsEl.innerHTML = `<div class="empty-state"><strong>Converting ${selectedUploads.length} file${selectedUploads.length === 1 ? "" : "s"}...</strong><span>Output appears here when ffmpeg finishes.</span></div>`;
+      appendLog(`Uploading ${selectedUploads.length} file(s) for MP4 conversion...`);
+      try {
+        const resp = await fetch("/convert_upload", { method: "POST", body: fd });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.ok) {
+          const msg = data.error || "Upload failed.";
+          uploadValidationTextEl.textContent = msg;
+          uploadValidationEl.hidden = false;
+          showToast(msg, "error");
+          appendLog("Upload failed: " + msg);
+          return;
+        }
+        upsertJob(data.job_id, {
+          kind: "upload_conversion",
+          title: selectedUploads.length === 1 ? selectedUploads[0].name : `${selectedUploads.length} uploaded videos`,
+          status: "processing",
+        });
+        appendLog(`Conversion started: ${data.output_folder}`);
+        showToast("Conversion started.", "info");
+        selectedUploads = [];
+        renderSelectedUploads();
+        setConsole(true);
+        openSSE(data.job_id);
+      } catch (e) {
+        showToast("Upload failed due to a network error.", "error");
+        appendLog("Upload error: " + e);
+      } finally {
+        btn.disabled = !FFMPEG_AVAILABLE;
+      }
+    });
+
+    /* ---------- History ---------- */
+    function buildHistoryRow(entry) {
+      const results = entry.results || [];
+      const row = document.createElement("article");
+      row.className = "history-row";
+      const isUpload = entry.kind === "upload_conversion";
+      const firstTitle = results.find((r) => r.title)?.title
+        || (isUpload ? "Uploaded video conversion" : "Download");
+      const extraCount = results.length > 1 ? ` (+${results.length - 1} more)` : "";
+      const timestamp = entry.timestamp ? new Date(entry.timestamp * 1000).toLocaleString() : "";
+
+      const platforms = new Set();
+      if (isUpload) {
+        platforms.add("Upload");
       } else {
-        list.forEach(h => historyEl.appendChild(buildHistoryEntry(h)));
-        historyOffset += list.length;
+        results.forEach((r) => {
+          if (r.platform) platforms.add(r.platform);
+          else if (r.url) platforms.add(detectPlatform(r.url));
+        });
       }
-    } finally {
-      btn.disabled = false;
-      updateHistoryPagination();
+
+      const hasError = results.some((r) => r.error);
+      const hasSaved = results.some((r) => r.saved);
+      const hasWarning = results.some((r) => r.conversion_warning);
+      const badgeCls = hasError && !hasSaved ? "error"
+        : (hasError || hasWarning) ? "warning"
+        : "done";
+      const badgeLabel = hasError && !hasSaved ? "Failed"
+        : hasError && hasSaved ? "Partial"
+        : hasWarning ? "Warning"
+        : "Saved";
+
+      const chipsHtml = Array.from(platforms).map((p) =>
+        `<span class="platform-chip ${escapeHtml(p.toLowerCase())}">${escapeHtml(p)}</span>`
+      ).join("");
+
+      const itemsHtml = results.map((r) => {
+        if (r.error) {
+          return `<div class="history-error">${escapeHtml(r.title || r.url || "Item")}: ${escapeHtml(r.error)}</div>`;
+        }
+        const warn = r.conversion_warning
+          ? `<div class="history-warning">${escapeHtml(r.conversion_warning)}</div>`
+          : "";
+        const saved = r.saved
+          ? `<button type="button" class="path-link" data-copy-path="${escapeHtml(r.saved)}" title="Copy path">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#i-copy"/></svg>
+              <span>${escapeHtml(r.saved)}</span>
+            </button>`
+          : "";
+        return `${saved}${warn}`;
+      }).join("");
+
+      row.innerHTML = `<div class="history-row-head">
+        <div class="history-title">${escapeHtml(firstTitle + extraCount)}</div>
+        <div class="row" style="flex:none;gap:8px;">
+          <span class="history-time">${escapeHtml(timestamp)}</span>
+          <span class="status-pill ${badgeCls}"><span class="status-dot" aria-hidden="true"></span>${escapeHtml(badgeLabel)}</span>
+        </div>
+      </div>
+      <div class="platform-chips">${chipsHtml}</div>
+      ${itemsHtml ? `<div class="history-items">${itemsHtml}</div>` : ""}`;
+      return row;
     }
-  }
 
-  async function refreshHistory(){
-    await loadHistoryPage(true);
-  }
-
-
-  // ---- Navbar feature tabs (Download / Convert to MP4) ----
-  const tabDownloadEl = document.getElementById("tab-download");
-  const tabConvertEl = document.getElementById("tab-convert");
-  const viewDownloadEl = document.getElementById("view-download");
-  const viewConvertEl = document.getElementById("view-convert");
-  const activityDownloadEl = document.getElementById("activity-download");
-  const activityConvertEl = document.getElementById("activity-convert");
-
-  function refreshIcons(){
-    if(window.lucide) lucide.createIcons();
-  }
-
-  function switchView(name){
-    const isDownload = name === "download";
-    viewDownloadEl.hidden = !isDownload;
-    viewConvertEl.hidden = isDownload;
-    activityDownloadEl.hidden = !isDownload;
-    activityConvertEl.hidden = isDownload;
-    tabDownloadEl.setAttribute("aria-selected", String(isDownload));
-    tabConvertEl.setAttribute("aria-selected", String(!isDownload));
-    tabDownloadEl.tabIndex = isDownload ? 0 : -1;
-    tabConvertEl.tabIndex = isDownload ? -1 : 0;
-    [isDownload ? viewDownloadEl : viewConvertEl,
-     isDownload ? activityDownloadEl : activityConvertEl].forEach((panel)=>{
-      panel.classList.remove("panel-in");
-      void panel.offsetWidth;  // restart the entrance animation
-      panel.classList.add("panel-in");
+    historyEl.addEventListener("click", (ev) => {
+      const copyBtn = ev.target.closest("[data-copy-path]");
+      if (copyBtn) copyToClipboard(copyBtn.getAttribute("data-copy-path"));
     });
-  }
 
-  tabDownloadEl.addEventListener("click", ()=> switchView("download"));
-  tabConvertEl.addEventListener("click", ()=> switchView("convert"));
-  document.querySelector('[role="tablist"]').addEventListener("keydown", (e)=>{
-    if(e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "Home" && e.key !== "End") return;
-    e.preventDefault();
-    const downloadSelected = tabDownloadEl.getAttribute("aria-selected") === "true";
-    const toDownload = e.key === "Home" ? true
-      : e.key === "End" ? false
-      : !downloadSelected;
-    switchView(toDownload ? "download" : "convert");
-    (toDownload ? tabDownloadEl : tabConvertEl).focus();
-  });
+    function updateHistoryPagination() {
+      historyTabBadgeEl.textContent = String(historyTotal);
+      historyTabBadgeEl.hidden = historyTotal === 0;
+      if (historyTotal === 0) {
+        historyPaginationEl.hidden = true;
+        return;
+      }
+      historyPaginationEl.hidden = false;
+      historyCountEl.textContent = `Showing ${historyOffset} of ${historyTotal}`;
+      historyLoadMoreBtn.hidden = historyOffset >= historyTotal;
+    }
 
-  // ---- Live Log console drawer (shared by both features) ----
-  const consoleDrawerEl = document.getElementById("console-drawer");
-  const consoleToggleEl = document.getElementById("console-toggle");
-  function setConsole(open){
-    consoleDrawerEl.classList.toggle("open", open);
-    consoleToggleEl.setAttribute("aria-expanded", String(open));
-  }
-  consoleToggleEl.addEventListener("click", ()=>{
-    setConsole(!consoleDrawerEl.classList.contains("open"));
-  });
+    async function loadHistoryPage(reset) {
+      const offset = reset ? 0 : historyOffset;
+      historyLoadMoreBtn.disabled = true;
+      try {
+        const resp = await fetch(`/history?offset=${offset}&limit=${HISTORY_PAGE_SIZE}`);
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const list = data.history || [];
+        historyTotal = data.total || 0;
+        if (reset) {
+          historyEl.innerHTML = "";
+          historyOffset = 0;
+        }
+        if (historyOffset === 0 && !list.length) {
+          historyEl.innerHTML = `<div class="empty-state"><strong>No history yet</strong><span>Finished downloads and conversions appear here.</span></div>`;
+        } else {
+          list.forEach((h) => historyEl.appendChild(buildHistoryRow(h)));
+          historyOffset += list.length;
+        }
+      } finally {
+        historyLoadMoreBtn.disabled = false;
+        updateHistoryPagination();
+      }
+    }
 
-  refreshIcons();
+    function refreshHistory() { return loadHistoryPage(true); }
 
-  async function boot(){
+    document.getElementById("refresh_history").addEventListener("click", refreshHistory);
+    historyLoadMoreBtn.addEventListener("click", () => loadHistoryPage(false));
+    document.getElementById("download_history").addEventListener("click", () => {
+      if (historyTotal === 0) {
+        showToast("No history to export yet.", "info");
+        return;
+      }
+      window.location = "/export_history";
+    });
+
+    /* ---------- Tabs ---------- */
+    const tabs = [tabDownloadEl, tabConvertEl, tabHistoryEl];
+    function switchView(name) {
+      const isDownload = name === "download";
+      const isConvert = name === "convert";
+      const isHistory = name === "history";
+
+      viewDownloadEl.hidden = !isDownload;
+      queuePanelEl.hidden = !isDownload;
+      viewConvertEl.hidden = !isConvert;
+      activityConvertEl.hidden = !isConvert;
+      viewHistoryEl.hidden = !isHistory;
+      workbenchGridEl.classList.toggle("single", isHistory);
+
+      tabDownloadEl.setAttribute("aria-selected", String(isDownload));
+      tabConvertEl.setAttribute("aria-selected", String(isConvert));
+      tabHistoryEl.setAttribute("aria-selected", String(isHistory));
+      tabDownloadEl.tabIndex = isDownload ? 0 : -1;
+      tabConvertEl.tabIndex = isConvert ? 0 : -1;
+      tabHistoryEl.tabIndex = isHistory ? 0 : -1;
+
+      const revealed = isDownload ? [viewDownloadEl, queuePanelEl]
+        : isConvert ? [viewConvertEl, activityConvertEl]
+        : [viewHistoryEl];
+      revealed.forEach((el) => {
+        el.classList.remove("panel-reveal");
+        void el.offsetWidth;
+        el.classList.add("panel-reveal");
+      });
+    }
+
+    tabDownloadEl.addEventListener("click", () => switchView("download"));
+    tabConvertEl.addEventListener("click", () => switchView("convert"));
+    tabHistoryEl.addEventListener("click", () => switchView("history"));
+
+    document.querySelector('[role="tablist"]').addEventListener("keydown", (ev) => {
+      const currentIdx = tabs.findIndex((t) => t.getAttribute("aria-selected") === "true");
+      let nextIdx = -1;
+      if (ev.key === "ArrowRight") nextIdx = (currentIdx + 1) % tabs.length;
+      else if (ev.key === "ArrowLeft") nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = tabs.length - 1;
+      if (nextIdx === -1) return;
+      ev.preventDefault();
+      const target = tabs[nextIdx];
+      target.click();
+      target.focus();
+    });
+
+    /* ---------- Resizable activity log drawer ---------- */
+    function setConsole(open) {
+      consoleDrawerEl.classList.toggle("open", open);
+      consoleToggleEl.setAttribute("aria-expanded", String(open));
+    }
+    consoleToggleEl.addEventListener("click", () => {
+      setConsole(!consoleDrawerEl.classList.contains("open"));
+    });
+    document.getElementById("clearlogs").addEventListener("click", clearLog);
+
+    let resizing = false;
+    consoleResizeEl.addEventListener("pointerdown", (ev) => {
+      resizing = true;
+      consoleDrawerEl.classList.add("resizing");
+      consoleResizeEl.setPointerCapture(ev.pointerId);
+    });
+    consoleResizeEl.addEventListener("pointermove", (ev) => {
+      if (!resizing) return;
+      const maxH = Math.round(window.innerHeight * 0.72);
+      const nextH = Math.max(120, Math.min(maxH, window.innerHeight - ev.clientY));
+      consoleDrawerEl.style.setProperty("--drawer-height", nextH + "px");
+    });
+    const stopResize = () => {
+      if (!resizing) return;
+      resizing = false;
+      consoleDrawerEl.classList.remove("resizing");
+    };
+    consoleResizeEl.addEventListener("pointerup", stopResize);
+    consoleResizeEl.addEventListener("pointercancel", stopResize);
+
+    /* ---------- Boot ---------- */
     refreshJobs();
     refreshHistory();
-  }
-  boot();
-</script>
+  </script>
 </body>
 </html>
 """
 
 @app.route("/")
 def index():
-    return render_template_string(INDEX_HTML, default_base=DEFAULT_BASE_SAVE)
+    return render_template_string(
+        INDEX_HTML,
+        default_base=DEFAULT_BASE_SAVE,
+        ffmpeg_available=bool(FFMPEG_PATH),
+        js_runtimes=list(JS_RUNTIMES.keys()),
+    )
 
 @app.route("/start_job", methods=["POST"])
 def start_job():
@@ -1782,6 +3104,7 @@ def start_job():
     jobs[job_id] = queue.Queue()
     job_status[job_id] = {"status":"queued", "urls": urls, "options": options, "retries_left": DEFAULT_RETRIES}
     # immediately enqueue to pending manager
+    ensure_manager_started()
     pending_queue.put(job_id)
     return {"job_id": job_id}
 
@@ -1792,12 +3115,18 @@ def queue_job():
 
 @app.route("/pending_jobs")
 def pending_jobs():
-    # Only unfinished jobs belong in the "Pending Jobs" panel.
+    # Only unfinished jobs belong in the queue endpoint.
     arr = []
     for jid, meta in job_status.items():
         if meta.get("status") == "done":
             continue
-        arr.append({"id": jid, "status": meta.get("status","queued"), "urls": meta.get("urls",[]), "kind": meta.get("kind","download")})
+        arr.append({
+            "id": jid,
+            "status": meta.get("status", "queued"),
+            "urls": meta.get("urls", []),
+            "kind": meta.get("kind", "download"),
+            "title": meta.get("title") or "",
+        })
     return {"jobs": arr}
 
 @app.route("/stream/<job_id>")
@@ -2000,9 +3329,31 @@ def converted_file(job_id, index):
     return send_file(path, as_attachment=True, download_name=os.path.basename(path))
 
 if __name__ == "__main__":
-    print(f"Starting Web Downloader C3. Default save folder: {DEFAULT_BASE_SAVE}")
-    print(f"yt-dlp {yt_dlp.version.__version__}  |  JS runtime: {', '.join(JS_RUNTIMES) or 'NONE (YouTube downloads may fail with HTTP 403)'}")
+    host = os.environ.get("HOST", DEFAULT_HOST)
+    port_raw = os.environ.get("PORT", str(DEFAULT_PORT))
+    try:
+        port = int(port_raw)
+    except ValueError:
+        sys.exit(f"Invalid PORT value: {port_raw!r}")
+
+    os.makedirs(DEFAULT_BASE_SAVE, exist_ok=True)
+    ensure_manager_started()
+
+    url = f"http://{host}:{port}"
+    print(f"Starting Web Downloader C3 at {url}")
+    print(f"Default save folder: {DEFAULT_BASE_SAVE}")
+    print(
+        f"yt-dlp {yt_dlp.version.__version__}  |  "
+        f"JS runtime: {', '.join(JS_RUNTIMES) or 'NONE (YouTube downloads may fail with HTTP 403)'}  |  "
+        f"ffmpeg: {'ok' if FFMPEG_PATH else 'missing (MP4 conversion disabled)'}"
+    )
     # Warn about an outdated yt-dlp without blocking startup.
     threading.Thread(target=check_ytdlp_version, daemon=True).start()
-    # start manager already launched above
-    app.run(debug=False, threaded=True)
+
+    no_browser = os.environ.get("NO_BROWSER", "").lower() in ("1", "true", "yes")
+    if not no_browser:
+        timer = threading.Timer(0.8, webbrowser.open, args=[url])
+        timer.daemon = True
+        timer.start()
+
+    app.run(host=host, port=port, debug=False, threaded=True)

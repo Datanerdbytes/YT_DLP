@@ -237,7 +237,11 @@ class UploadConversionTests(unittest.TestCase):
         self.base_dir = Path(self.temp_dir.name) / "downloads"
         self.upload_dir = Path(self.temp_dir.name) / "uploads"
         self.upload_dir.mkdir()
+        self.history_file = Path(self.temp_dir.name) / "history.json"
         self.output_folder = self.base_dir / "Uploads"
+        history_patcher = mock.patch.object(downloader, "HISTORY_FILE", str(self.history_file))
+        history_patcher.start()
+        self.addCleanup(history_patcher.stop)
         for target in (downloader.jobs, downloader.job_status):
             patcher = mock.patch.dict(target, {}, clear=True)
             patcher.start()
@@ -290,6 +294,11 @@ class UploadConversionTests(unittest.TestCase):
         messages = self.drain()
         self.assertIn(f"✅ Saved: {output}", messages)
         self.assertIn("=== UPLOAD CONVERSION FINISHED: 1 converted, 0 failed ===", messages)
+        history = json.loads(self.history_file.read_text(encoding="utf-8"))
+        self.assertEqual(history[0]["kind"], "upload_conversion")
+        self.assertEqual(history[0]["results"][0]["title"], "My_Clip.mp4")
+        self.assertEqual(history[0]["results"][0]["saved"], str(output))
+        self.assertEqual(history[0]["results"][0]["platform"], "Upload")
 
     def test_existing_mp4_is_never_overwritten(self):
         self.output_folder.mkdir(parents=True)
@@ -441,25 +450,26 @@ class UploadConversionTests(unittest.TestCase):
 
 
 class IndexHtmlStructureTests(unittest.TestCase):
-    """The redesigned page: navbar-separated features in a 3-column layout.
-
-    Download and Convert are separate tab views (navbar), the live log lives
-    in a shared console drawer, and every pre-existing element id the
-    JavaScript wires up must survive exactly once.
-    """
+    """The redesigned workbench: 3 navbar tabs, unified queue, inline format picker, zero CDN."""
 
     REQUIRED_IDS = [
-        "tab-download", "tab-convert", "view-download", "view-convert",
-        "activity-download", "activity-convert", "side-panel", "shared-bar",
-        "console-drawer", "console-toggle",
-        "dropzone", "urls", "platform-chips", "url-validation",
-        "best", "audio_only", "download_playlist", "convert_mp4",
-        "format_code", "base_dir", "choose_clipboard", "list_formats",
-        "start", "batch", "clearlogs", "log",
+        "tab-download", "tab-convert", "tab-history",
+        "view-download", "view-convert", "view-history",
+        "queue-panel", "queue-count", "activity-convert",
+        "shared-bar", "status-ffmpeg", "status-js",
+        "console-drawer", "console-toggle", "console-preview", "console-resize",
+        "toast-region", "status-announcer",
+        "urls", "clear_urls", "platform-chips", "url-validation",
+        "format-code-wrap", "format_code", "list_formats",
+        "format-picker", "format-filter", "format-table-body", "format-picker-close",
+        "download_playlist", "convert_mp4", "convert-mp4-label",
+        "base_dir", "choose_clipboard", "start",
+        "clearlogs", "log",
         "active-jobs", "active-jobs-empty",
         "upload-dropzone", "upload_files", "upload-selection",
-        "convert_upload", "upload-results",
-        "jobs", "history", "history-pagination", "history-count",
+        "upload-selection-head", "upload-selection-count", "clear_uploads",
+        "upload-validation", "convert_upload", "upload-results",
+        "history", "history-tab-badge", "history-pagination", "history-count",
         "history_load_more", "refresh_history", "download_history",
         "theme-toggle", "theme-icon",
     ]
@@ -501,36 +511,46 @@ class IndexHtmlStructureTests(unittest.TestCase):
                 self.html.count(f'id="{element_id}"'), 1, element_id
             )
 
-    def test_navbar_tabs_separate_the_two_features(self):
+    def test_navbar_tabs_separate_download_convert_and_history(self):
         tab_download = self.elements["tab-download"][1]
         tab_convert = self.elements["tab-convert"][1]
+        tab_history = self.elements["tab-history"][1]
         self.assertEqual(tab_download["role"], "tab")
         self.assertEqual(tab_download["aria-selected"], "true")
         self.assertEqual(tab_download["aria-controls"], "view-download")
         self.assertEqual(tab_convert["role"], "tab")
         self.assertEqual(tab_convert["aria-selected"], "false")
         self.assertEqual(tab_convert["aria-controls"], "view-convert")
-        # Download is the landing view; Convert starts hidden.
+        self.assertEqual(tab_history["role"], "tab")
+        self.assertEqual(tab_history["aria-selected"], "false")
+        self.assertEqual(tab_history["aria-controls"], "view-history")
+        self.assertNotIn("hidden", self.elements["view-download"][1])
+        self.assertNotIn("hidden", self.elements["queue-panel"][1])
         self.assertIn("hidden", self.elements["view-convert"][1])
         self.assertIn("hidden", self.elements["activity-convert"][1])
-        self.assertNotIn("hidden", self.elements["view-download"][1])
+        self.assertIn("hidden", self.elements["view-history"][1])
 
-    def test_convert_form_is_not_stacked_inside_download_view(self):
+    def test_views_keep_their_own_panels_separate(self):
+        self.assertIn("view-download", self.ancestors["urls"])
+        self.assertIn("view-download", self.ancestors["format-picker"])
+        self.assertIn("queue-panel", self.ancestors["active-jobs"])
         self.assertIn("view-convert", self.ancestors["upload-dropzone"])
         self.assertNotIn("view-download", self.ancestors["upload-dropzone"])
-        self.assertIn("view-download", self.ancestors["urls"])
         self.assertIn("activity-convert", self.ancestors["upload-results"])
-        self.assertIn("activity-download", self.ancestors["active-jobs"])
+        self.assertIn("view-history", self.ancestors["history"])
 
-    def test_shared_panels_stay_outside_the_tab_views(self):
+    def test_shared_chrome_and_local_first_constraints(self):
         self.assertIn("shared-bar", self.ancestors["base_dir"])
+        self.assertIn("shared-bar", self.ancestors["status-ffmpeg"])
+        self.assertIn("shared-bar", self.ancestors["status-js"])
         self.assertIn("console-drawer", self.ancestors["log"])
         self.assertIn("console-drawer", self.ancestors["clearlogs"])
-        self.assertIn("side-panel", self.ancestors["jobs"])
-        self.assertIn("side-panel", self.ancestors["history"])
         toggle = self.elements["console-toggle"][1]
         self.assertEqual(toggle["aria-expanded"], "false")
-        self.assertEqual(toggle["aria-controls"], "console-drawer")
+        # Offline-first: no external CDN fonts/icons, no blocking alert() dialogs.
+        self.assertNotIn("fonts.googleapis.com", self.html)
+        self.assertNotIn("unpkg.com/lucide", self.html)
+        self.assertNotIn("alert(", self.html)
 
 
 if __name__ == "__main__":
