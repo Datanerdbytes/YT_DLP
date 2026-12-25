@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 
 # Virtualenv (machine-specific, ~42MB)
+.venv/
 my_venv/
 venv/
 env/
